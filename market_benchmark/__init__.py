@@ -16,6 +16,7 @@ from .normalization import (
     NormalizationResult,
     live_goal_market_preference_key,
     normalize_live_asian_plus_one_markets,
+    normalize_live_eu_plus_one_half_markets,
     normalize_live_goal_markets,
     remove_vig_proportional,
 )
@@ -40,6 +41,7 @@ __all__ = [
     "live_goal_market_preference_key",
     "market_journal_paths",
     "normalize_live_asian_plus_one_markets",
+    "normalize_live_eu_plus_one_half_markets",
     "normalize_live_goal_markets",
     "remove_vig_proportional",
 ]

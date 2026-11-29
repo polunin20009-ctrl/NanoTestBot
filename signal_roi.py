@@ -1,6 +1,6 @@
-"""Forward-looking dual ROI ledger for published Telegram signals.
+"""Forward-looking triple ROI ledger for published Telegram signals.
 
-Same signal, two parallel 1u stakes:
+Same signal, three parallel 1u stakes:
 
 1) European Over (current goals + 0.5)
    - 0 more goals => LOSS => -1
@@ -10,6 +10,10 @@ Same signal, two parallel 1u stakes:
    - 0 more goals => LOSS => -1
    - exactly 1   => PUSH => 0
    - 2+ more     => WIN  => +(odds - 1)
+
+3) European Over (current goals + 1.5)
+   - 0–1 more goals => LOSS => -1
+   - 2+ more        => WIN  => +(odds - 1)
 
 Odds prefer a real live quote:
 - freeze at successful send when available
@@ -37,17 +41,30 @@ from typing import Any, Dict, Iterable, Mapping, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 DEFAULT_STATE_FILE = Path("stats") / "signal_roi_ledger.json"
 UNIT_STAKE = 1.0
-MODEL_NAME = "dual_over_plus_0_5_and_asian_plus_1_0"
+MODEL_NAME = "triple_over_plus_0_5_asian_plus_1_0_eu_plus_1_5"
 
 LEG_EU = "eu_plus_0_5"
 LEG_ASIAN = "asian_plus_1_0"
-LEG_KEYS = (LEG_EU, LEG_ASIAN)
+LEG_EU_1_5 = "eu_plus_1_5"
+LEG_KEYS = (LEG_EU, LEG_ASIAN, LEG_EU_1_5)
 
 SELECTION_EU = "over_current_goals_plus_0_5"
 SELECTION_ASIAN = "over_current_goals_plus_1_0"
+SELECTION_EU_1_5 = "over_current_goals_plus_1_5"
+
+LEG_LINE_OFFSETS = {
+    LEG_EU: 0.5,
+    LEG_ASIAN: 1.0,
+    LEG_EU_1_5: 1.5,
+}
+LEG_SELECTIONS = {
+    LEG_EU: SELECTION_EU,
+    LEG_ASIAN: SELECTION_ASIAN,
+    LEG_EU_1_5: SELECTION_EU_1_5,
+}
 
 STATUS_OPEN = "open"
 STATUS_PENDING_QUOTE = "pending_quote"
@@ -223,6 +240,12 @@ def european_outcome_from_goals(*, goals_at_signal: int, goals_final: int) -> st
     return "WIN" if int(goals_final) - int(goals_at_signal) >= 1 else "LOSS"
 
 
+def european_plus_1_5_outcome_from_goals(
+    *, goals_at_signal: int, goals_final: int
+) -> str:
+    return "WIN" if int(goals_final) - int(goals_at_signal) >= 2 else "LOSS"
+
+
 def asian_outcome_from_goals(*, goals_at_signal: int, goals_final: int) -> str:
     delta = int(goals_final) - int(goals_at_signal)
     if delta <= 0:
@@ -230,6 +253,38 @@ def asian_outcome_from_goals(*, goals_at_signal: int, goals_final: int) -> str:
     if delta == 1:
         return "PUSH"
     return "WIN"
+
+
+def leg_line_offset(leg_key: str) -> float:
+    try:
+        return float(LEG_LINE_OFFSETS[leg_key])
+    except KeyError as exc:
+        raise ValueError(f"unknown leg: {leg_key}") from exc
+
+
+def selection_for_leg(leg_key: str) -> str:
+    try:
+        return str(LEG_SELECTIONS[leg_key])
+    except KeyError as exc:
+        raise ValueError(f"unknown leg: {leg_key}") from exc
+
+
+def outcome_for_leg(
+    leg_key: str, *, goals_at_signal: int, goals_final: int
+) -> str:
+    if leg_key == LEG_EU:
+        return european_outcome_from_goals(
+            goals_at_signal=goals_at_signal, goals_final=goals_final
+        )
+    if leg_key == LEG_ASIAN:
+        return asian_outcome_from_goals(
+            goals_at_signal=goals_at_signal, goals_final=goals_final
+        )
+    if leg_key == LEG_EU_1_5:
+        return european_plus_1_5_outcome_from_goals(
+            goals_at_signal=goals_at_signal, goals_final=goals_final
+        )
+    raise ValueError(f"unknown leg: {leg_key}")
 
 
 def pnl_units(
@@ -433,9 +488,12 @@ def _apply_imputed_odds_to_leg(
     if leg.get("line") is None and goals_at_signal is not None:
         leg["line"] = float(goals_at_signal) + float(line_offset)
     if not leg.get("selection"):
-        leg["selection"] = (
-            SELECTION_ASIAN if abs(line_offset - 1.0) < 1e-9 else SELECTION_EU
-        )
+        if abs(line_offset - 1.0) < 1e-9:
+            leg["selection"] = SELECTION_ASIAN
+        elif abs(line_offset - 1.5) < 1e-9:
+            leg["selection"] = SELECTION_EU_1_5
+        else:
+            leg["selection"] = SELECTION_EU
     return True
 
 
@@ -464,13 +522,12 @@ def impute_leg_with_average(
     goals_at = _safe_int(bet.get("goals_at_signal"))
     if goals_at is None:
         goals_at = int(bet.get("score_home") or 0) + int(bet.get("score_away") or 0)
-    line_offset = 0.5 if leg_key == LEG_EU else 1.0
     return _apply_imputed_odds_to_leg(
         leg,
         avg_odds=float(avg),
         known_n=int(known_n),
         goals_at_signal=goals_at,
-        line_offset=line_offset,
+        line_offset=leg_line_offset(leg_key),
         basis_reason=str(basis_reason),
     )
 
@@ -489,7 +546,7 @@ def impute_missing_leg_odds(
     avg, known_n = average_known_leg_odds(ledger, leg_key)
     if avg is None or known_n <= 0:
         return 0
-    line_offset = 0.5 if leg_key == LEG_EU else 1.0
+    line_offset = leg_line_offset(leg_key)
     changed = 0
     for bet in (ledger.get("bets") or {}).values():
         if not isinstance(bet, dict):
@@ -656,6 +713,10 @@ def open_published_signal_bet(
     asian_quote_status: str = "unavailable",
     asian_quote_record_key: Optional[str] = None,
     asian_line: Optional[float] = None,
+    eu_1_5_over_decimal: Optional[float] = None,
+    eu_1_5_quote_status: str = "unavailable",
+    eu_1_5_quote_record_key: Optional[str] = None,
+    eu_1_5_line: Optional[float] = None,
     # backward-compat single-leg kwargs (treated as asian if dual missing)
     over_decimal: Optional[float] = None,
     quote_status: Optional[str] = None,
@@ -664,7 +725,7 @@ def open_published_signal_bet(
     message_id: Optional[int] = None,
     stake_units: float = UNIT_STAKE,
 ) -> Dict[str, Any]:
-    """Register one published signal with dual ROI legs. Idempotent per fixture."""
+    """Register one published signal with triple ROI legs. Idempotent per fixture."""
     ensure_epoch(ledger)
     fixture_key = str(int(fixture_id))
     existing = ledger.setdefault("bets", {}).get(fixture_key)
@@ -694,53 +755,49 @@ def open_published_signal_bet(
             return False, str(status or "quote_unavailable")
         return True, None
 
-    eu_odds = _safe_float(eu_over_decimal)
-    asian_odds = _safe_float(asian_over_decimal)
-    eu_ok, eu_reason = _usable(eu_odds, eu_quote_status)
-    asian_ok, asian_reason = _usable(asian_odds, asian_quote_status)
-
-    eu_target = _safe_float(eu_line)
-    if eu_target is None:
-        eu_target = float(goals_at_signal) + 0.5
-    asian_target = _safe_float(asian_line)
-    if asian_target is None:
-        asian_target = float(goals_at_signal) + 1.0
-
+    quote_inputs = (
+        (LEG_EU, eu_over_decimal, eu_quote_status, eu_quote_record_key, eu_line),
+        (
+            LEG_ASIAN,
+            asian_over_decimal,
+            asian_quote_status,
+            asian_quote_record_key,
+            asian_line,
+        ),
+        (
+            LEG_EU_1_5,
+            eu_1_5_over_decimal,
+            eu_1_5_quote_status,
+            eu_1_5_quote_record_key,
+            eu_1_5_line,
+        ),
+    )
     pending_deadline = _fmt_utc(
         sent_at + timedelta(seconds=quote_fill_window_seconds())
     )
-    # Missing live quote at send => pending late-fill (unless pre-epoch).
-    eu_pending = (not eu_ok) and eu_reason != "pre_epoch"
-    asian_pending = (not asian_ok) and asian_reason != "pre_epoch"
-
-    eu_leg = _empty_leg(
-        selection=SELECTION_EU,
-        line=eu_target,
-        over_decimal=eu_odds,
-        quote_status=eu_quote_status,
-        quote_record_key=eu_quote_record_key,
-        usable=eu_ok,
-        exclude_reason=eu_reason,
-        stake_units=stake_units,
-        pending=eu_pending,
-        pending_deadline_utc=pending_deadline if eu_pending else None,
-    )
-    asian_leg = _empty_leg(
-        selection=SELECTION_ASIAN,
-        line=asian_target,
-        over_decimal=asian_odds,
-        quote_status=asian_quote_status,
-        quote_record_key=asian_quote_record_key,
-        usable=asian_ok,
-        exclude_reason=asian_reason,
-        stake_units=stake_units,
-        pending=asian_pending,
-        pending_deadline_utc=pending_deadline if asian_pending else None,
-    )
-    if eu_ok:
-        eu_leg["odds_source"] = ODDS_SOURCE_REAL
-    if asian_ok:
-        asian_leg["odds_source"] = ODDS_SOURCE_REAL
+    legs: Dict[str, Any] = {}
+    for leg_key, raw_odds, raw_status, raw_key, raw_line in quote_inputs:
+        odds = _safe_float(raw_odds)
+        ok, reason = _usable(odds, raw_status)
+        target = _safe_float(raw_line)
+        if target is None:
+            target = float(goals_at_signal) + leg_line_offset(leg_key)
+        pending = (not ok) and reason != "pre_epoch"
+        leg = _empty_leg(
+            selection=selection_for_leg(leg_key),
+            line=target,
+            over_decimal=odds,
+            quote_status=raw_status,
+            quote_record_key=raw_key,
+            usable=ok,
+            exclude_reason=reason,
+            stake_units=stake_units,
+            pending=pending,
+            pending_deadline_utc=pending_deadline if pending else None,
+        )
+        if ok:
+            leg["odds_source"] = ODDS_SOURCE_REAL
+        legs[leg_key] = leg
     bet = {
         "fixture_id": int(fixture_id),
         "sent_at_utc": _fmt_utc(sent_at),
@@ -753,10 +810,7 @@ def open_published_signal_bet(
         "goals_final": None,
         "goals_after_signal": None,
         "quote_fill_window_seconds": int(quote_fill_window_seconds()),
-        "legs": {
-            LEG_EU: eu_leg,
-            LEG_ASIAN: asian_leg,
-        },
+        "legs": legs,
     }
     ledger.setdefault("bets", {})[fixture_key] = bet
     return bet
@@ -811,26 +865,28 @@ def settle_published_signal_bet(
     if goals_at is None:
         goals_at = int(bet.get("score_home") or 0) + int(bet.get("score_away") or 0)
 
+    outcomes: Dict[str, str] = {}
     if goals_final is not None:
         bet["goals_final"] = int(goals_final)
         bet["goals_after_signal"] = int(goals_final) - int(goals_at)
-        eu_out = european_outcome_from_goals(
-            goals_at_signal=int(goals_at), goals_final=int(goals_final)
-        )
-        asian_out = asian_outcome_from_goals(
-            goals_at_signal=int(goals_at), goals_final=int(goals_final)
-        )
+        for leg_key in LEG_KEYS:
+            outcomes[leg_key] = outcome_for_leg(
+                leg_key,
+                goals_at_signal=int(goals_at),
+                goals_final=int(goals_final),
+            )
     elif outcome is not None:
-        # Legacy: apply same WIN/LOSS to EU only; asian needs goal delta.
-        eu_out = str(outcome).upper()
-        asian_out = str(outcome).upper()
-        if asian_out not in {"WIN", "LOSS", "PUSH"}:
+        # Legacy: apply same WIN/LOSS/PUSH to every present leg.
+        legacy = str(outcome).upper()
+        if legacy not in {"WIN", "LOSS", "PUSH"}:
             return bet
+        for leg_key in LEG_KEYS:
+            outcomes[leg_key] = legacy
     else:
         return bet
 
     if impute_missing_odds:
-        for leg_key, offset in ((LEG_EU, 0.5), (LEG_ASIAN, 1.0)):
+        for leg_key in LEG_KEYS:
             leg = legs.get(leg_key)
             if not isinstance(leg, dict) or leg.get("status") == STATUS_SETTLED:
                 continue
@@ -846,7 +902,7 @@ def settle_published_signal_bet(
                     avg_odds=float(avg),
                     known_n=int(known_n),
                     goals_at_signal=goals_at,
-                    line_offset=offset,
+                    line_offset=leg_line_offset(leg_key),
                     basis_reason=IMPUTE_REASON_SETTLED_PENDING,
                 )
             elif leg_is_pending_quote(leg):
@@ -857,32 +913,23 @@ def settle_published_signal_bet(
                     closed_at_utc=settled_at,
                 )
 
-    eu_leg = legs.get(LEG_EU)
-    asian_leg = legs.get(LEG_ASIAN)
-    if isinstance(eu_leg, dict):
-        if leg_is_pending_quote(eu_leg):
+    for leg_key, leg_out in outcomes.items():
+        leg = legs.get(leg_key)
+        if not isinstance(leg, dict):
+            continue
+        if goals_final is None and leg_key != LEG_EU and leg_out not in {
+            "WIN",
+            "LOSS",
+            "PUSH",
+        }:
+            continue
+        if leg_is_pending_quote(leg):
             exclude_pending_leg(
-                eu_leg,
+                leg,
                 reason=EXCLUDE_REASON_SETTLED_NO_ODDS,
                 closed_at_utc=settled_at,
             )
-        _settle_leg(eu_leg, outcome=eu_out, settled_at_utc=settled_at)
-    if isinstance(asian_leg, dict) and goals_final is not None:
-        if leg_is_pending_quote(asian_leg):
-            exclude_pending_leg(
-                asian_leg,
-                reason=EXCLUDE_REASON_SETTLED_NO_ODDS,
-                closed_at_utc=settled_at,
-            )
-        _settle_leg(asian_leg, outcome=asian_out, settled_at_utc=settled_at)
-    elif isinstance(asian_leg, dict) and asian_out in {"WIN", "LOSS", "PUSH"}:
-        if leg_is_pending_quote(asian_leg):
-            exclude_pending_leg(
-                asian_leg,
-                reason=EXCLUDE_REASON_SETTLED_NO_ODDS,
-                closed_at_utc=settled_at,
-            )
-        _settle_leg(asian_leg, outcome=asian_out, settled_at_utc=settled_at)
+        _settle_leg(leg, outcome=leg_out, settled_at_utc=settled_at)
     return bet
 
 
@@ -904,19 +951,36 @@ def _migrate_legacy_bet_to_legs(bet: Dict[str, Any]) -> Dict[str, Any]:
         "exclude_reason": bet.get("exclude_reason"),
         "settled_at_utc": bet.get("settled_at_utc"),
     }
-    empty = _empty_leg(
-        selection=SELECTION_EU if selection != SELECTION_EU else SELECTION_ASIAN,
-        line=None,
-        over_decimal=None,
-        quote_status="legacy_missing",
-        quote_record_key=None,
-        usable=False,
-        exclude_reason="legacy_single_leg",
-        stake_units=UNIT_STAKE,
-    )
+
+    def _legacy_empty(sel: str) -> Dict[str, Any]:
+        return _empty_leg(
+            selection=sel,
+            line=None,
+            over_decimal=None,
+            quote_status="legacy_missing",
+            quote_record_key=None,
+            usable=False,
+            exclude_reason="legacy_single_leg",
+            stake_units=UNIT_STAKE,
+        )
+
     if selection == SELECTION_EU:
-        return {LEG_EU: leg, LEG_ASIAN: empty}
-    return {LEG_EU: empty, LEG_ASIAN: leg}
+        return {
+            LEG_EU: leg,
+            LEG_ASIAN: _legacy_empty(SELECTION_ASIAN),
+            LEG_EU_1_5: _legacy_empty(SELECTION_EU_1_5),
+        }
+    if selection == SELECTION_EU_1_5:
+        return {
+            LEG_EU: _legacy_empty(SELECTION_EU),
+            LEG_ASIAN: _legacy_empty(SELECTION_ASIAN),
+            LEG_EU_1_5: leg,
+        }
+    return {
+        LEG_EU: _legacy_empty(SELECTION_EU),
+        LEG_ASIAN: leg,
+        LEG_EU_1_5: _legacy_empty(SELECTION_EU_1_5),
+    }
 
 
 @dataclass(frozen=True)
@@ -1014,6 +1078,18 @@ def _leg_title(leg: str) -> str:
         return "🇪🇺 Over +0.5 (евро)"
     if leg == LEG_ASIAN:
         return "🌏 Over +1.0 (азиат, возврат при ровно +1)"
+    if leg == LEG_EU_1_5:
+        return "🇪🇺 Over +1.5 (евро, нужно ≥2 гола)"
+    return leg
+
+
+def _leg_odds_label(leg: str) -> str:
+    if leg == LEG_EU:
+        return "Over +0.5"
+    if leg == LEG_ASIAN:
+        return "азиат Over +1"
+    if leg == LEG_EU_1_5:
+        return "Over +1.5"
     return leg
 
 
@@ -1161,10 +1237,10 @@ def format_roi_message(summary: RoiPeriodSummary) -> str:
         lines.append(f"📈 {label}: {summary.pass_rate_pct:.0f}%")
     lines.append("")
     if summary.avg_real_odds is not None:
-        odds_label = "Over +0.5" if summary.leg == LEG_EU else "азиат Over +1"
+        odds_label = _leg_odds_label(summary.leg)
         lines.append(f"💸 Средний кэф известных ({odds_label}): {summary.avg_real_odds:.3f}")
     elif summary.avg_odds is not None:
-        odds_label = "Over +0.5" if summary.leg == LEG_EU else "азиат Over +1"
+        odds_label = _leg_odds_label(summary.leg)
         lines.append(f"💸 Средний кэф ({odds_label}): {summary.avg_odds:.3f}")
     lines.append(f"📦 Ставок (юниты): {summary.stake_units:.0f}")
     sign = "+" if summary.pnl_units >= 0 else ""
@@ -1178,6 +1254,16 @@ def format_roi_message(summary: RoiPeriodSummary) -> str:
 def format_dual_roi_message(
     eu: RoiPeriodSummary,
     asian: RoiPeriodSummary,
+    eu_1_5: Optional[RoiPeriodSummary] = None,
+) -> str:
+    """Format ROI report for two or three legs (third optional for compat)."""
+    return format_triple_roi_message(eu, asian, eu_1_5)
+
+
+def format_triple_roi_message(
+    eu: RoiPeriodSummary,
+    asian: RoiPeriodSummary,
+    eu_1_5: Optional[RoiPeriodSummary] = None,
 ) -> str:
     parts = [
         format_roi_message(eu),
@@ -1186,20 +1272,32 @@ def format_dual_roi_message(
         "",
         format_roi_message(asian),
     ]
-    if eu.roi_pct is not None and asian.roi_pct is not None:
+    if eu_1_5 is not None:
+        parts.extend(["", "────────", "", format_roi_message(eu_1_5)])
+
+    scored = [
+        ("Over +0.5", eu.roi_pct),
+        ("Азиат +1", asian.roi_pct),
+    ]
+    if eu_1_5 is not None:
+        scored.append(("Over +1.5", eu_1_5.roi_pct))
+    present = [(label, value) for label, value in scored if value is not None]
+    if len(present) >= 2:
         parts.extend(["", "⚖️ Сравнение ROI:"])
-        parts.append(f"• Over +0.5: {eu.roi_pct:+.1f}%")
-        parts.append(f"• Азиат +1: {asian.roi_pct:+.1f}%")
-        if asian.roi_pct > eu.roi_pct + 1e-9:
-            parts.append("Пока лучше: азиат +1")
-        elif eu.roi_pct > asian.roi_pct + 1e-9:
-            parts.append("Пока лучше: Over +0.5")
+        for label, value in present:
+            parts.append(f"• {label}: {value:+.1f}%")
+        best_label, best_value = max(present, key=lambda row: row[1])
+        worst_value = min(value for _, value in present)
+        if best_value > worst_value + 1e-9:
+            parts.append(f"Пока лучше: {best_label}")
         else:
             parts.append("Пока примерно равны")
+
+    stake_count = 3 if eu_1_5 is not None else 2
     parts.extend(
         [
             "",
-            "Один сигнал = две параллельные ставки по 1 юниту.",
+            f"Один сигнал = {stake_count} параллельные ставки по 1 юниту.",
             "Нет кэфа при отправке → ждём тот же счёт несколько минут.",
             "Если гол раньше кэфа (или окно истекло) → средний кэф известных сигналов.",
         ]
@@ -1223,6 +1321,10 @@ def record_open_and_save(
     asian_quote_status: str = "unavailable",
     asian_quote_record_key: Optional[str] = None,
     asian_line: Optional[float] = None,
+    eu_1_5_over_decimal: Optional[float] = None,
+    eu_1_5_quote_status: str = "unavailable",
+    eu_1_5_quote_record_key: Optional[str] = None,
+    eu_1_5_line: Optional[float] = None,
     over_decimal: Optional[float] = None,
     quote_status: Optional[str] = None,
     quote_record_key: Optional[str] = None,
@@ -1249,6 +1351,10 @@ def record_open_and_save(
             asian_quote_status=asian_quote_status,
             asian_quote_record_key=asian_quote_record_key,
             asian_line=asian_line,
+            eu_1_5_over_decimal=eu_1_5_over_decimal,
+            eu_1_5_quote_status=eu_1_5_quote_status,
+            eu_1_5_quote_record_key=eu_1_5_quote_record_key,
+            eu_1_5_line=eu_1_5_line,
             over_decimal=over_decimal,
             quote_status=quote_status,
             quote_record_key=quote_record_key,
@@ -1366,4 +1472,5 @@ def build_period_message(period: str, *, path: Optional[Any] = None) -> str:
             save_ledger(ledger, target)
         eu = summarize_period(ledger, period, leg=LEG_EU)
         asian = summarize_period(ledger, period, leg=LEG_ASIAN)
-        return format_dual_roi_message(eu, asian)
+        eu_1_5 = summarize_period(ledger, period, leg=LEG_EU_1_5)
+        return format_triple_roi_message(eu, asian, eu_1_5)

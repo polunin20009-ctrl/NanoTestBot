@@ -6,6 +6,7 @@ import pytest
 
 from market_benchmark import (
     LiveGoalMarketSpec,
+    normalize_live_eu_plus_one_half_markets,
     normalize_live_goal_markets,
     remove_vig_proportional,
 )
@@ -360,3 +361,27 @@ def test_remove_vig_validates_inputs_and_sums_to_one() -> None:
         remove_vig_proportional(1, 2)
     with pytest.raises(ValueError):
         remove_vig_proportional(math.nan, 2)
+
+
+def test_normalizes_eu_plus_one_half_line() -> None:
+    # Score 1-1 => current goals 2 => EU +1.5 line is 3.5
+    result = normalize_live_eu_plus_one_half_markets(
+        _payload(
+            _entry(
+                score=(1, 1),
+                odds=[
+                    {
+                        "id": 25,
+                        "name": "Match Goals",
+                        "values": _values(line="3.5", over="2.55", under="1.48"),
+                    }
+                ],
+            )
+        ),
+        captured_at_utc=CAPTURED,
+    )
+    assert result.accepted_count == 1
+    record = result.records[0]
+    assert record["line"] == pytest.approx(3.5)
+    assert record["over_decimal"] == pytest.approx(2.55)
+    assert record["market_type"] == "eu_over_current_plus_1_5"

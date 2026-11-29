@@ -739,3 +739,28 @@ def normalize_live_asian_plus_one_markets(
         target_event="asian_two_more_goals_push_on_one_to90",
         source_market_type="asian_match_total_goals",
     )
+
+
+def normalize_live_eu_plus_one_half_markets(
+    payload: object,
+    *,
+    captured_at_utc: Optional[TimestampLike] = None,
+    fixture_id: Optional[object] = None,
+    current_goals: Optional[object] = None,
+) -> NormalizationResult:
+    """Normalize European Over (current goals + 1.5) quotes for ROI settlement.
+
+    Settlement: 0–1 more goals = LOSS, 2+ more = WIN (no push).
+    """
+
+    return normalize_live_goal_markets(
+        payload,
+        captured_at_utc=captured_at_utc,
+        fixture_id=fixture_id,
+        current_goals=current_goals,
+        market_specs=DEFAULT_LIVE_GOAL_MARKETS,
+        line_offset=Decimal("1.5"),
+        market_type="eu_over_current_plus_1_5",
+        target_event="at_least_two_more_goals_to90_normal_time",
+        source_market_type="match_total_goals",
+    )
