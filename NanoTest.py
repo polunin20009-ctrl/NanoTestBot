@@ -107,6 +107,7 @@ from market_benchmark import (
     AppendOnlyMarketJournal,
     SNAPSHOT_RECORD_TYPE as MARKET_SNAPSHOT_RECORD_TYPE,
     normalize_live_asian_plus_one_markets,
+    normalize_live_eu_plus_one_half_markets,
     normalize_live_goal_markets,
 )
 from wide_research.automatic_champion import (
@@ -9234,9 +9235,13 @@ def _signal_roi_quote_bundle_for_send(
 
     eu_quote, eu_status = _latest_market_quote_for_observation(observation)
     asian_quote, asian_status = _latest_asian_roi_quote_for_observation(observation)
+    eu_1_5_quote, eu_1_5_status = _latest_eu_1_5_roi_quote_for_observation(
+        observation
+    )
     return {
         "eu": _pack(eu_quote, eu_status),
         "asian": _pack(asian_quote, asian_status),
+        "eu_1_5": _pack(eu_1_5_quote, eu_1_5_status),
     }
 
 
@@ -9262,6 +9267,7 @@ def _record_signal_roi_open(
         )
         eu = quotes["eu"]
         asian = quotes["asian"]
+        eu_1_5 = quotes["eu_1_5"]
         bet = signal_roi.record_open_and_save(
             fixture_id=int(match_id),
             sent_at_utc=datetime.fromtimestamp(float(sent_at_ts), tz=timezone.utc),
@@ -9277,20 +9283,27 @@ def _record_signal_roi_open(
             asian_quote_status=str(asian.get("quote_status") or "unavailable"),
             asian_quote_record_key=asian.get("quote_record_key"),
             asian_line=asian.get("line"),
+            eu_1_5_over_decimal=eu_1_5.get("over_decimal"),
+            eu_1_5_quote_status=str(eu_1_5.get("quote_status") or "unavailable"),
+            eu_1_5_quote_record_key=eu_1_5.get("quote_record_key"),
+            eu_1_5_line=eu_1_5.get("line"),
             message_id=int(message_id),
             path=SIGNAL_ROI_LEDGER_FILE,
         )
         legs = bet.get("legs") if isinstance(bet.get("legs"), dict) else {}
         eu_leg = legs.get(signal_roi.LEG_EU) or {}
         asian_leg = legs.get(signal_roi.LEG_ASIAN) or {}
+        eu_1_5_leg = legs.get(signal_roi.LEG_EU_1_5) or {}
         logger.info(
             "[SIGNAL_ROI] open fixture_id=%s eu_status=%s eu_over=%s "
-            "asian_status=%s asian_over=%s",
+            "asian_status=%s asian_over=%s eu15_status=%s eu15_over=%s",
             match_id,
             eu_leg.get("status"),
             eu_leg.get("over_decimal"),
             asian_leg.get("status"),
             asian_leg.get("over_decimal"),
+            eu_1_5_leg.get("status"),
+            eu_1_5_leg.get("over_decimal"),
         )
     except Exception:
         logger.exception("[SIGNAL_ROI] failed_to_open fixture_id=%s", match_id)
@@ -9316,15 +9329,18 @@ def _record_signal_roi_settle(
         legs = bet.get("legs") if isinstance(bet.get("legs"), dict) else {}
         eu_leg = legs.get(signal_roi.LEG_EU) or {}
         asian_leg = legs.get(signal_roi.LEG_ASIAN) or {}
+        eu_1_5_leg = legs.get(signal_roi.LEG_EU_1_5) or {}
         logger.info(
             "[SIGNAL_ROI] settle fixture_id=%s goals_after=%s "
-            "eu=%s/%s asian=%s/%s",
+            "eu=%s/%s asian=%s/%s eu15=%s/%s",
             match_id,
             bet.get("goals_after_signal"),
             eu_leg.get("outcome"),
             eu_leg.get("pnl_units"),
             asian_leg.get("outcome"),
             asian_leg.get("pnl_units"),
+            eu_1_5_leg.get("outcome"),
+            eu_1_5_leg.get("pnl_units"),
         )
     except Exception:
         logger.exception("[SIGNAL_ROI] failed_to_settle fixture_id=%s", match_id)
@@ -9369,7 +9385,10 @@ def _roi_late_fill_quote_validation_reason(
     if _safe_int(quote.get("current_goals"), -1) != current_goals:
         return "quote_total_mismatch"
     line = _market_finite_float(quote.get("line"))
-    target_offset = 0.5 if leg_key == signal_roi.LEG_EU else 1.0
+    try:
+        target_offset = signal_roi.leg_line_offset(leg_key)
+    except ValueError:
+        return "quote_unknown_leg"
     expected_line = _market_finite_float(leg.get("line"))
     if expected_line is None:
         expected_line = float(current_goals) + float(target_offset)
@@ -21847,6 +21866,85 @@ def _latest_asian_roi_quote_for_observation(
     return None, reasons[0] if reasons else "no_recent_quote"
 
 
+def _eu_1_5_roi_quote_validation_reason(
+    quote: Mapping[str, Any],
+    observation: Mapping[str, Any],
+) -> Optional[str]:
+    """Validate European Over (current+1.5) quote for ROI freeze at send time."""
+    observation_time = _parse_iso_utc(observation.get("created_at_utc"))
+    captured_time = _parse_iso_utc(quote.get("captured_at_utc"))
+    provider_time = _parse_iso_utc(quote.get("provider_update_utc"))
+    if observation_time is None:
+        return "observation_timestamp_missing"
+    if captured_time is None:
+        return "quote_timestamp_missing"
+    if captured_time > observation_time:
+        return "quote_captured_after_observation"
+    if (
+        observation_time - captured_time
+    ).total_seconds() > MARKET_BENCHMARK_MAX_QUOTE_AGE_SECONDS:
+        return "quote_too_old"
+    if provider_time is None:
+        return "provider_update_timestamp_missing"
+    if provider_time > observation_time:
+        return "provider_update_after_observation"
+    if (provider_time - captured_time).total_seconds() > 5.0:
+        return "provider_update_after_capture"
+    if (
+        observation_time - provider_time
+    ).total_seconds() > MARKET_BENCHMARK_MAX_QUOTE_AGE_SECONDS:
+        return "provider_quote_too_old"
+    match = (
+        observation.get("match")
+        if isinstance(observation.get("match"), Mapping)
+        else {}
+    )
+    score_home = _safe_int(match.get("score_home"), -1)
+    score_away = _safe_int(match.get("score_away"), -1)
+    if score_home < 0 or score_away < 0:
+        return "observation_score_missing"
+    if (
+        _safe_int(quote.get("score_home"), -2) != score_home
+        or _safe_int(quote.get("score_away"), -2) != score_away
+    ):
+        return "quote_score_mismatch"
+    current_goals = score_home + score_away
+    if _safe_int(quote.get("current_goals"), -1) != current_goals:
+        return "quote_total_mismatch"
+    line = _market_finite_float(quote.get("line"))
+    if line is None or not math.isclose(
+        line, current_goals + 1.5, abs_tol=1e-9
+    ):
+        return "quote_line_mismatch"
+    odds = signal_roi.extract_over_decimal(quote)
+    if odds is None or odds <= 1.0:
+        return "quote_odds_missing"
+    if quote.get("shadow_only") is not True:
+        return "quote_not_shadow_only"
+    if quote.get("production_applied") is not False:
+        return "quote_production_flag_invalid"
+    return None
+
+
+def _latest_eu_1_5_roi_quote_for_observation(
+    observation: Mapping[str, Any],
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    fixture_id = _safe_int(observation.get("fixture_id"), -1)
+    with _market_benchmark_lock:
+        history = copy.deepcopy(
+            _market_benchmark_quote_cache.get(fixture_id) or []
+        )
+    if not history:
+        return None, "no_recent_quote"
+    reasons: List[str] = []
+    for quote in reversed(history):
+        reason = _eu_1_5_roi_quote_validation_reason(quote, observation)
+        if reason is None:
+            return quote, "available"
+        reasons.append(reason)
+    return None, reasons[0] if reasons else "no_recent_quote"
+
+
 def _market_model_probability_payload(
     prediction: Optional[Mapping[str, Any]],
     *,
@@ -22114,14 +22212,21 @@ def _persist_market_benchmark_payload(
         payload,
         captured_at_utc=captured,
     )
+    eu_1_5_normalized = normalize_live_eu_plus_one_half_markets(
+        payload,
+        captured_at_utc=captured,
+    )
     rejection_counts = Counter(
         str(record.get("reason") or "unknown")
         for record in normalized.rejections
     )
     for record in asian_normalized.rejections:
         rejection_counts[f"asian_{record.get('reason') or 'unknown'}"] += 1
+    for record in eu_1_5_normalized.rejections:
+        rejection_counts[f"eu15_{record.get('reason') or 'unknown'}"] += 1
     accepted: List[Dict[str, Any]] = []
     accepted_asian: List[Dict[str, Any]] = []
+    accepted_eu_1_5: List[Dict[str, Any]] = []
     captured_time = _parse_iso_utc(captured)
 
     def _accept_quote_window(
@@ -22162,6 +22267,12 @@ def _persist_market_benchmark_payload(
         )
         if record is not None:
             accepted_asian.append(record)
+    for raw_record in eu_1_5_normalized.records:
+        record = _accept_quote_window(
+            raw_record, counts=rejection_counts, prefix="eu15_"
+        )
+        if record is not None:
+            accepted_eu_1_5.append(record)
 
     response = payload.get("response") if isinstance(payload, Mapping) else None
     errors = payload.get("errors") if isinstance(payload, Mapping) else None
@@ -22178,15 +22289,19 @@ def _persist_market_benchmark_payload(
         "raw_live_entries": len(response) if isinstance(response, list) else 0,
         "accepted_quotes": len(accepted),
         "accepted_asian_quotes": len(accepted_asian),
+        "accepted_eu_1_5_quotes": len(accepted_eu_1_5),
         "rejection_counts": dict(sorted(rejection_counts.items())),
         "request_valid": response_valid,
         "api_errors_present": not response_valid,
         "shadow_only": True,
         "production_applied": False,
     }
-    # Journal keeps the primary +0.5 research stream; Asian quotes feed ROI cache.
+    # Journal keeps the primary +0.5 research stream; Asian/+1.5 quotes feed ROI cache.
     results = target_journal.append_many([*accepted, poll_record])
-    _market_cache_update([*accepted, *accepted_asian], captured_at_utc=captured)
+    _market_cache_update(
+        [*accepted, *accepted_asian, *accepted_eu_1_5],
+        captured_at_utc=captured,
+    )
     # balanced-two-rule is the production gate and its market-pressure member
     # needs the same causal quote cache regardless of rare-discovery settings.
     _market_research_quote_cache.update(accepted, captured)

@@ -17,6 +17,16 @@ def test_outcome_helpers():
     assert roi.asian_outcome_from_goals(goals_at_signal=5, goals_final=5) == "LOSS"
     assert roi.asian_outcome_from_goals(goals_at_signal=5, goals_final=6) == "PUSH"
     assert roi.asian_outcome_from_goals(goals_at_signal=5, goals_final=7) == "WIN"
+    assert (
+        roi.european_plus_1_5_outcome_from_goals(goals_at_signal=5, goals_final=6)
+        == "LOSS"
+    )
+    assert (
+        roi.european_plus_1_5_outcome_from_goals(goals_at_signal=5, goals_final=7)
+        == "WIN"
+    )
+    assert roi.leg_line_offset(roi.LEG_EU_1_5) == 1.5
+    assert roi.selection_for_leg(roi.LEG_EU_1_5) == roi.SELECTION_EU_1_5
 
 
 def test_dual_open_settle_and_compare(tmp_path):
@@ -24,7 +34,7 @@ def test_dual_open_settle_and_compare(tmp_path):
     epoch = datetime(2026, 11, 3, 21, 0, tzinfo=timezone.utc)
     ledger = roi.empty_ledger(epoch_utc=epoch.isoformat())
 
-    # Signal at 2-3: EU line 5.5 @ 1.20, Asian line 6.0 @ 2.35
+    # Signal at 2-3: EU 5.5 @ 1.20, Asian 6.0 @ 2.35, EU+1.5 6.5 @ 3.10
     roi.open_published_signal_bet(
         ledger,
         fixture_id=101,
@@ -39,8 +49,11 @@ def test_dual_open_settle_and_compare(tmp_path):
         asian_over_decimal=2.35,
         asian_quote_status="available",
         asian_line=6.0,
+        eu_1_5_over_decimal=3.10,
+        eu_1_5_quote_status="available",
+        eu_1_5_line=6.5,
     )
-    # Only EU quote available
+    # Only EU +0.5 quote available
     roi.open_published_signal_bet(
         ledger,
         fixture_id=102,
@@ -54,13 +67,15 @@ def test_dual_open_settle_and_compare(tmp_path):
         eu_line=0.5,
         asian_over_decimal=None,
         asian_quote_status="no_recent_quote",
+        eu_1_5_over_decimal=None,
+        eu_1_5_quote_status="no_recent_quote",
     )
 
     # Final 2-5 = +2 goals after signal
-    # EU: WIN +0.20 ; Asian: WIN +1.35
+    # EU: WIN +0.20 ; Asian: WIN +1.35 ; EU+1.5: WIN +2.10
     roi.settle_published_signal_bet(ledger, fixture_id=101, goals_final=7)
     # Final 0-1 = +1 goal
-    # EU: WIN +0.40 ; Asian: excluded (no quote)
+    # EU: WIN +0.40 ; Asian: imputed PUSH ; EU+1.5: imputed LOSS
     roi.settle_published_signal_bet(ledger, fixture_id=102, goals_final=1)
     roi.save_ledger(ledger, path)
 
@@ -68,8 +83,10 @@ def test_dual_open_settle_and_compare(tmp_path):
     legs101 = loaded["bets"]["101"]["legs"]
     assert legs101[roi.LEG_EU]["outcome"] == "WIN"
     assert legs101[roi.LEG_ASIAN]["outcome"] == "WIN"
+    assert legs101[roi.LEG_EU_1_5]["outcome"] == "WIN"
     assert abs(legs101[roi.LEG_EU]["pnl_units"] - 0.20) < 1e-9
     assert abs(legs101[roi.LEG_ASIAN]["pnl_units"] - 1.35) < 1e-9
+    assert abs(legs101[roi.LEG_EU_1_5]["pnl_units"] - 2.10) < 1e-9
     # Asian leg for 102 had no quote, so it is imputed from the known 2.35 average
     # and settles as PUSH on exactly +1 goal after signal.
     asian102 = loaded["bets"]["102"]["legs"][roi.LEG_ASIAN]
@@ -79,22 +96,36 @@ def test_dual_open_settle_and_compare(tmp_path):
     assert asian102["outcome"] == "PUSH"
     assert asian102["pnl_units"] == 0.0
     assert loaded["bets"]["102"]["legs"][roi.LEG_EU]["outcome"] == "WIN"
+    eu15_102 = loaded["bets"]["102"]["legs"][roi.LEG_EU_1_5]
+    assert eu15_102["status"] == "settled"
+    assert eu15_102["odds_source"] == roi.ODDS_SOURCE_IMPUTED_AVG
+    assert abs(float(eu15_102["over_decimal"]) - 3.10) < 1e-9
+    assert eu15_102["outcome"] == "LOSS"
+    assert eu15_102["pnl_units"] == -1.0
 
     eu = roi.summarize_period(loaded, "all", leg=roi.LEG_EU, now_utc=epoch + timedelta(days=1))
     asian = roi.summarize_period(
         loaded, "all", leg=roi.LEG_ASIAN, now_utc=epoch + timedelta(days=1)
+    )
+    eu15 = roi.summarize_period(
+        loaded, "all", leg=roi.LEG_EU_1_5, now_utc=epoch + timedelta(days=1)
     )
     assert eu.settled == 2 and eu.plus == 2
     assert abs(eu.pnl_units - 0.60) < 1e-9
     assert asian.settled == 2 and asian.plus == 1 and asian.push == 1 and asian.excluded == 0
     assert asian.imputed == 1
     assert abs(asian.pnl_units - 1.35) < 1e-9
+    assert eu15.settled == 2 and eu15.plus == 1 and eu15.minus == 1
+    assert eu15.imputed == 1
+    assert abs(eu15.pnl_units - 1.10) < 1e-9
 
-    message = roi.format_dual_roi_message(eu, asian)
+    message = roi.format_triple_roi_message(eu, asian, eu15)
     assert "Over +0.5" in message
     assert "азиат" in message.lower() or "Азиат" in message
+    assert "Over +1.5" in message
     assert "Сравнение ROI" in message
     assert "средним кэфом" in message.lower()
+    assert "3 параллельные" in message
 
 
 def test_push_only_on_asian(tmp_path):
@@ -113,6 +144,9 @@ def test_push_only_on_asian(tmp_path):
         asian_over_decimal=1.80,
         asian_quote_status="available",
         asian_line=2.0,
+        eu_1_5_over_decimal=2.40,
+        eu_1_5_quote_status="available",
+        eu_1_5_line=2.5,
     )
     # Exactly +1 goal after signal
     roi.settle_published_signal_bet(ledger, fixture_id=7, goals_final=2)
@@ -121,6 +155,8 @@ def test_push_only_on_asian(tmp_path):
     assert abs(legs[roi.LEG_EU]["pnl_units"] - 0.25) < 1e-9
     assert legs[roi.LEG_ASIAN]["outcome"] == "PUSH"
     assert legs[roi.LEG_ASIAN]["pnl_units"] == 0.0
+    assert legs[roi.LEG_EU_1_5]["outcome"] == "LOSS"
+    assert legs[roi.LEG_EU_1_5]["pnl_units"] == -1.0
 
 
 def test_open_is_idempotent():
