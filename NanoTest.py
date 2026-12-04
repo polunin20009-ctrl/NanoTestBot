@@ -186,6 +186,7 @@ from outcome_revision import (
     outcome_revision as get_outcome_revision,
     outcome_schema_version as get_outcome_schema_version,
 )
+from tmp_junk_cleanup import cleanup_goalbot_tmp_junk, format_cleanup_log_line
 
 try:
     import telegram_analysis_ui as signal_analysis_ui
@@ -4646,6 +4647,8 @@ MAINTENANCE_MAX_RUNTIME_SECONDS = 60
 MAINTENANCE_PROGRESS_LOG_SECONDS = 5
 MAINTENANCE_STEP_TIMEOUT_SECONDS = 20
 MAINTENANCE_WATCHDOG_SECONDS = 10 * 60
+TMP_JUNK_CLEANUP_INTERVAL_SECONDS = 30 * 60
+TMP_JUNK_CLEANUP_MIN_AGE_SECONDS = 30 * 60
 LIVE_STATUS_SHORTS = {"1H", "2H", "ET", "LIVE", "HT"}
 
 _maintenance_runtime_lock = threading.RLock()
@@ -4920,11 +4923,39 @@ def _state_cleanup_safe() -> bool:
         return False
 
 
+def _tmp_junk_cleanup_safe(
+    *,
+    min_age_seconds: float = TMP_JUNK_CLEANUP_MIN_AGE_SECONDS,
+    dry_run: bool = False,
+) -> bool:
+    """Remove orphaned Shadow ML / wide-discovery temp junk under /tmp."""
+    try:
+        report = cleanup_goalbot_tmp_junk(
+            tmp_root="/tmp",
+            min_age_seconds=float(min_age_seconds),
+            dry_run=bool(dry_run),
+        )
+        logger.info(format_cleanup_log_line(report))
+        return True
+    except Exception:
+        logger.exception("[TMP_JUNK_CLEANUP] failed")
+        return False
+
+
 def run_cleanup_with_time_limit(max_seconds: int = MAINTENANCE_MAX_RUNTIME_SECONDS, safe_mode: bool = False) -> bool:
     budget = max(10.0, float(max_seconds or MAINTENANCE_MAX_RUNTIME_SECONDS))
     cleanup_started_at = time.time()
 
     logger.info("[MAINT] start cleanup (safe_mode=%s, budget=%ss)", safe_mode, int(budget))
+    # Temp junk cleanup is independent of live matches: it only deletes known
+    # /tmp prefixes that are old and not referenced by a running worker.
+    _run_cleanup_step_with_timeout(
+        "tmp junk cleanup",
+        _tmp_junk_cleanup_safe,
+        timeout_seconds=min(MAINTENANCE_STEP_TIMEOUT_SECONDS, budget),
+        cleanup_started_at=cleanup_started_at,
+        total_budget_seconds=budget,
+    )
     active_count = _count_active_matches()
     logger.info("[MAINT] active_matches count=%s", active_count)
 
@@ -4980,6 +5011,7 @@ def cleanup_now() -> bool:
 def maintenance_daemon() -> None:
     logger.info("[MAINT] maintenance daemon started")
     next_pending_check_ts = 0.0
+    next_tmp_junk_cleanup_ts = 0.0
 
     try:
         maintenance_state = _get_maintenance_state()
@@ -4999,6 +5031,13 @@ def maintenance_daemon() -> None:
             now_dt = now_msk()
             today_msk = now_dt.strftime("%Y-%m-%d")
             target_reached = (now_dt.hour, now_dt.minute) >= (MAINTENANCE_TARGET_HOUR, MAINTENANCE_TARGET_MINUTE)
+
+            if now_ts >= next_tmp_junk_cleanup_ts:
+                next_tmp_junk_cleanup_ts = now_ts + float(TMP_JUNK_CLEANUP_INTERVAL_SECONDS)
+                try:
+                    _tmp_junk_cleanup_safe()
+                except Exception:
+                    logger.exception("[TMP_JUNK_CLEANUP] periodic sweep failed")
 
             maintenance_state = _get_maintenance_state()
             last_cleanup_date = maintenance_state.get("last_cleanup_date_msk")
