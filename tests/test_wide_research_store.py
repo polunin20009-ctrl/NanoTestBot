@@ -583,3 +583,44 @@ def test_safe_realpath_validation_and_timezone_validation(tmp_path):
     store.register_rule("r", {"feature": "x"})
     with pytest.raises(ValueError, match="timezone"):
         store.register_phase("p", "r", starts_at_utc="2026-08-27T10:00:00")
+
+
+def test_enrich_trigger_calibration_inputs_fills_missing_ml_to90(tmp_path) -> None:
+    store = make_store(tmp_path)
+    register(store)
+    assert store.claim_first_trigger(
+        phase_id="phase-v1",
+        rule_id="rule-v1",
+        fixture_id="fixture-1",
+        observation_id="obs-1",
+        triggered_at_utc="2026-08-27T10:05:00Z",
+        minute=46,
+        league="League A",
+        input_data={
+            "matched_values": {
+                "bot.prob_to90": 84.0,
+                "ml.rolling.prob_next_15": 42.0,
+            }
+        },
+    )
+    assert store.enrich_trigger_calibration_inputs(
+        phase_id="phase-v1",
+        rule_id="rule-v1",
+        fixture_id="fixture-1",
+        observation_id="obs-1",
+        calibration_inputs={
+            "ml.rolling.prob_to90": 85.5,
+            "ml.rolling.prob_next_15": 42.0,
+        },
+    )
+    trigger = store.list_triggers(phase_id="phase-v1")[0]
+    assert trigger["input"]["calibration_inputs"]["bot.prob_to90"] == 84.0
+    assert trigger["input"]["calibration_inputs"]["ml.rolling.prob_to90"] == 85.5
+    with pytest.raises(ImmutableRecordError, match="overwrite"):
+        store.enrich_trigger_calibration_inputs(
+            phase_id="phase-v1",
+            rule_id="rule-v1",
+            fixture_id="fixture-1",
+            observation_id="obs-1",
+            calibration_inputs={"ml.rolling.prob_to90": 90.0},
+        )

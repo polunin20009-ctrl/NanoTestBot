@@ -1597,6 +1597,87 @@ class WideResearchStore:
                 )
             return inserted
 
+    def enrich_trigger_calibration_inputs(
+        self,
+        *,
+        phase_id: str,
+        rule_id: str,
+        fixture_id: Any,
+        observation_id: Any,
+        calibration_inputs: Mapping[str, Any],
+    ) -> bool:
+        """Add missing probability fields into an existing trigger payload.
+
+        Outcomes and identity stay immutable. Only absent
+        ``calibration_inputs`` keys are filled so dual bot/ML calibration can
+        recover older rows that stored clause matches without ``*_to90``.
+        """
+
+        from .prob_threshold_calibration import normalize_trigger_calibration_inputs
+
+        phase = _required_text(phase_id, "phase_id")
+        rule = _required_text(rule_id, "rule_id")
+        fixture = _required_text(fixture_id, "fixture_id")
+        observation = _required_text(observation_id, "observation_id")
+        additions = {
+            str(key): float(value)
+            for key, value in dict(calibration_inputs or {}).items()
+            if value is not None
+        }
+        if not additions:
+            return False
+        with self._write(projected_bytes=8192) as connection:
+            row = connection.execute(
+                """
+                SELECT input_json
+                FROM triggers
+                WHERE phase_id=? AND rule_id=? AND fixture_id=? AND observation_id=?
+                """,
+                (phase, rule, fixture, observation),
+            ).fetchone()
+            if row is None:
+                return False
+            current = json.loads(row["input_json"])
+            existing = normalize_trigger_calibration_inputs(current)
+            existing_cal = dict(
+                existing.get("calibration_inputs")
+                if isinstance(existing.get("calibration_inputs"), dict)
+                else {}
+            )
+            for key, value in additions.items():
+                if key in existing_cal and float(existing_cal[key]) != float(value):
+                    raise ImmutableRecordError(
+                        f"refusing to overwrite existing {key} on trigger"
+                    )
+            before_keys = set(existing_cal)
+            enriched = normalize_trigger_calibration_inputs(
+                existing,
+                feature_values=additions,
+            )
+            after_cal = enriched.get("calibration_inputs")
+            after_keys = set(after_cal) if isinstance(after_cal, dict) else set()
+            if after_keys <= before_keys:
+                return False
+            new_json = _canonical_json(enriched)
+            if new_json == row["input_json"]:
+                return False
+            connection.execute(
+                """
+                UPDATE triggers
+                SET input_json=?, updated_at_utc=?
+                WHERE phase_id=? AND rule_id=? AND fixture_id=? AND observation_id=?
+                """,
+                (
+                    new_json,
+                    _utc_timestamp(datetime.now(timezone.utc), "updated_at_utc"),
+                    phase,
+                    rule,
+                    fixture,
+                    observation,
+                ),
+            )
+            return True
+
     @staticmethod
     def _normalize_outcome(record: Mapping[str, Any]) -> Dict[str, Any]:
         observation_id = _required_text(record.get("observation_id"), "observation_id")

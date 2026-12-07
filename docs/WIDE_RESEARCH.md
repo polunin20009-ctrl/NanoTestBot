@@ -273,14 +273,18 @@ Two tracks are calibrated in parallel on the same combination outcomes:
 - `bot` (`bot.prob_to90`) — the live publication track
 - `rolling_ml` (`ml.rolling.prob_to90`) — shadow-only comparison track
 
-Each new champion/portfolio trigger stores both values in
-`calibration_inputs` when available. On reconcile, **every competing candidate
-phase** is calibrated independently. Each track scores a fixed grid (default
-75.0–90.0 step 0.5). For every floor `t` the selector computes the Wilson lower
-confidence bound of the hit rate among triggers with probability `>= t`. A
-floor is eligible only with at least 40 resolved samples for that track. The
-selected floor must strictly beat the no-floor baseline LCB; otherwise that
-track stays inactive.
+Each new champion/portfolio trigger stores bot/ML probabilities in
+`calibration_inputs` when available (`bot.prob_to90`, `ml.rolling.prob_to90`,
+and the matching `*_next_15` horizons used by some rules). Older discovery
+rows that only kept clause `matched_values` can be repaired with
+`scripts/backfill_trigger_ml_calibration.py`, which fills missing ML fields
+from `data/shadow_ml_rolling_predictions.jsonl` without overwriting existing
+values. On reconcile, **every competing candidate phase** is calibrated
+independently. Each track scores a fixed grid (default 75.0–90.0 step 0.5).
+For every floor `t` the selector computes the Wilson lower confidence bound of
+the hit rate among triggers with probability `>= t`. A floor is eligible only
+with at least 40 resolved samples for that track. The selected floor must
+strictly beat the no-floor baseline LCB; otherwise that track stays inactive.
 
 Only the **active champion** bot track can block Telegram publication:
 `combination_pass AND bot.prob_to90 >= bot_threshold`. Challenger floors are

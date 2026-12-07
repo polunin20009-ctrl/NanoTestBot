@@ -107,14 +107,59 @@ def test_extract_and_persist_calibration_inputs() -> None:
     values = {
         "bot.prob_to90": 84.25,
         "bot.baseline_prob_to90": 70.0,
+        "bot.prob_next_15": 41.0,
         "ml.rolling.prob_to90": 86.5,
+        "ml.rolling.prob_next_15": 44.25,
     }
     payload = {"calibration_inputs": calibration_inputs_from_feature_values(values)}
     assert extract_bot_prob_to90(payload) == 84.25
     assert extract_rolling_ml_prob_to90(payload) == 86.5
+    assert payload["calibration_inputs"]["ml.rolling.prob_next_15"] == 44.25
     assert extract_bot_prob_to90(
         {"source_input": {"matched_values": {"bot.prob_to90": 79.5}}}
     ) == 79.5
+
+
+def test_normalize_and_enrich_missing_ml_to90_from_prediction() -> None:
+    from wide_research.prob_threshold_calibration import (
+        enrich_calibration_inputs_from_rolling_prediction,
+        normalize_trigger_calibration_inputs,
+    )
+
+    old = {
+        "nomination_evidence": True,
+        "source_input": {
+            "matched_values": {
+                "bot.prob_to90": 86.7,
+                "ml.rolling.prob_next_15": 47.2,
+            }
+        },
+    }
+    normalized = normalize_trigger_calibration_inputs(old)
+    assert normalized["calibration_inputs"]["bot.prob_to90"] == 86.7
+    assert normalized["calibration_inputs"]["ml.rolling.prob_next_15"] == 47.2
+    assert "ml.rolling.prob_to90" not in normalized["calibration_inputs"]
+
+    enriched = enrich_calibration_inputs_from_rolling_prediction(
+        normalized,
+        {
+            "record_type": "shadow_ml_rolling_prediction",
+            "predictions": {
+                "to90": {
+                    "status": "ok",
+                    "calibrated_probability_pct": 86.7,
+                    "production_applied": False,
+                },
+                "next15": {
+                    "status": "ok",
+                    "calibrated_probability_pct": 47.2,
+                    "production_applied": False,
+                },
+            },
+        },
+    )
+    assert extract_rolling_ml_prob_to90(enriched) == 86.7
+    assert enriched["calibration_inputs"]["ml.rolling.prob_next_15"] == 47.2
 
 
 def test_rolling_ml_prob_from_prediction_record() -> None:
