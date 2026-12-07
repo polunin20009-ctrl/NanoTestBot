@@ -18,7 +18,10 @@ from typing import Any, Iterator, Mapping, Optional, Sequence
 
 from .features import FEATURE_SCHEMA_VERSION, extract_features, evaluate_universe
 from .lifecycle import ActiveManifestCache
-from .prob_threshold_calibration import calibration_inputs_from_feature_values
+from .prob_threshold_calibration import (
+    calibration_inputs_from_feature_values,
+    normalize_trigger_calibration_inputs,
+)
 from .rules import evaluate_rule, evaluate_snapshot, rule_manifest_from_dict
 from .schema import PASS
 from .store import WideResearchStore
@@ -217,7 +220,20 @@ class WideShadowLayer:
                 clause.feature: values.get(clause.feature)
                 for clause in manifest.clauses
             }
-            calibration_inputs = calibration_inputs_from_feature_values(values)
+            input_data = normalize_trigger_calibration_inputs(
+                {
+                    "manifest_hash": manifest.manifest_hash,
+                    "matched_values": matched_values,
+                    "calibration_inputs": calibration_inputs_from_feature_values(
+                        values
+                    ),
+                    "feature_contracts": dict(
+                        _mapping(vector.get("contracts"))
+                    ),
+                    "stage": snapshot.get("stage"),
+                },
+                feature_values=values,
+            )
             inserted = self.store.claim_first_trigger(
                 phase_id=str(phase.get("phase_id") or ""),
                 rule_id=manifest.rule_id,
@@ -226,15 +242,7 @@ class WideShadowLayer:
                 triggered_at_utc=observed_at,
                 minute=minute,
                 league=league,
-                input_data={
-                    "manifest_hash": manifest.manifest_hash,
-                    "matched_values": matched_values,
-                    "calibration_inputs": calibration_inputs,
-                    "feature_contracts": dict(
-                        _mapping(vector.get("contracts"))
-                    ),
-                    "stage": snapshot.get("stage"),
-                },
+                input_data=input_data,
             )
             if inserted:
                 claimed.append(

@@ -35,6 +35,7 @@ from .prob_threshold_calibration import (
     calibration_summary_row,
     extract_bot_prob_to90,
     extract_rolling_ml_prob_to90,
+    normalize_trigger_calibration_inputs,
     publication_track_calibration,
     slim_dual_calibration_for_cache,
 )
@@ -567,6 +568,9 @@ def import_ready_discovery_evidence(
     for trigger in source_store.list_triggers(
         phase_id=str(source_phase["phase_id"])
     ):
+        source_input = normalize_trigger_calibration_inputs(
+            dict(_mapping(trigger.get("input")))
+        )
         inserted = target_store.claim_first_trigger(
             phase_id=spec.phase_id,
             rule_id=spec.rule_id,
@@ -575,12 +579,20 @@ def import_ready_discovery_evidence(
             triggered_at_utc=trigger.get("triggered_at_utc"),
             minute=trigger.get("minute"),
             league=trigger.get("league"),
-            input_data={
-                "nomination_evidence": True,
-                "source_profile": source_profile,
-                "source_phase_id": str(source_phase["phase_id"]),
-                "source_input": dict(_mapping(trigger.get("input"))),
-            },
+            input_data=normalize_trigger_calibration_inputs(
+                {
+                    "nomination_evidence": True,
+                    "source_profile": source_profile,
+                    "source_phase_id": str(source_phase["phase_id"]),
+                    "source_input": source_input,
+                    "calibration_inputs": dict(
+                        _mapping(source_input.get("calibration_inputs"))
+                    ),
+                    "matched_values": dict(
+                        _mapping(source_input.get("matched_values"))
+                    ),
+                }
+            ),
         )
         claimed += int(inserted)
         status = str(

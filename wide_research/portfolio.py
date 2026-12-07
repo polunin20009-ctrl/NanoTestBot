@@ -14,7 +14,10 @@ from typing import Any, Mapping, Optional, Sequence
 
 from .features import FEATURE_SCHEMA_VERSION, evaluate_universe, extract_features
 from .live import WideShadowLayer
-from .prob_threshold_calibration import calibration_inputs_from_feature_values
+from .prob_threshold_calibration import (
+    calibration_inputs_from_feature_values,
+    normalize_trigger_calibration_inputs,
+)
 from .rules import (
     Clause,
     RuleManifest,
@@ -474,7 +477,23 @@ class FrozenPortfolioLayer(WideShadowLayer):
             )
             if not passed_members:
                 continue
-            calibration_inputs = calibration_inputs_from_feature_values(values)
+            input_data = normalize_trigger_calibration_inputs(
+                {
+                    "portfolio_hash": spec.manifest()["portfolio_hash"],
+                    "passed_members": passed_members,
+                    "member_evaluations": member_results,
+                    "matched_values": matched_values,
+                    "calibration_inputs": calibration_inputs_from_feature_values(
+                        values
+                    ),
+                    "feature_contracts": dict(
+                        _mapping(vector.get("contracts"))
+                    ),
+                    "stage": snapshot.get("stage"),
+                    "production_applied": False,
+                },
+                feature_values=values,
+            )
             inserted = self.store.claim_first_trigger(
                 phase_id=spec.phase_id,
                 rule_id=spec.rule_id,
@@ -483,18 +502,7 @@ class FrozenPortfolioLayer(WideShadowLayer):
                 triggered_at_utc=observed_at,
                 minute=minute,
                 league=league,
-                input_data={
-                    "portfolio_hash": spec.manifest()["portfolio_hash"],
-                    "passed_members": passed_members,
-                    "member_evaluations": member_results,
-                    "matched_values": matched_values,
-                    "calibration_inputs": calibration_inputs,
-                    "feature_contracts": dict(
-                        _mapping(vector.get("contracts"))
-                    ),
-                    "stage": snapshot.get("stage"),
-                    "production_applied": False,
-                },
+                input_data=input_data,
             )
             if inserted:
                 claimed.append(

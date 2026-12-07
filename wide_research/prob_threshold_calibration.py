@@ -121,22 +121,122 @@ def hit_rate_lcb(wins: int, total: int, *, z: float = DEFAULT_LCB_Z) -> float:
     return float(lower)
 
 
+CALIBRATION_INPUT_FEATURES = (
+    "bot.prob_to90",
+    "bot.baseline_prob_to90",
+    "bot.prob_next_15",
+    "ml.rolling.prob_to90",
+    "ml.rolling.prob_next_15",
+    "ml.static.prob_to90",
+)
+
+
 def calibration_inputs_from_feature_values(
     values: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Persist bot and ML probabilities used later for dual calibration."""
+    """Persist bot and ML probabilities used later for dual calibration.
+
+    Keep both horizons when present: ``*_to90`` for floor calibration and
+    ``*_next_15`` so operators can compare the same moment the rule matched.
+    """
 
     payload: dict[str, Any] = {}
-    for feature in (
-        "bot.prob_to90",
-        "bot.baseline_prob_to90",
-        "ml.rolling.prob_to90",
-        "ml.static.prob_to90",
-    ):
+    for feature in CALIBRATION_INPUT_FEATURES:
         prob = _finite(values.get(feature))
         if prob is not None:
             payload[feature] = float(prob)
     return payload
+
+
+def merge_calibration_inputs(*parts: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Merge calibration probability maps without overwriting existing values."""
+
+    merged: dict[str, Any] = {}
+    for part in parts:
+        for feature, value in _mapping(part).items():
+            if feature in merged:
+                continue
+            prob = _finite(value)
+            if prob is not None:
+                merged[str(feature)] = float(prob)
+    return merged
+
+
+def normalize_trigger_calibration_inputs(
+    input_data: Mapping[str, Any] | None,
+    *,
+    feature_values: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Ensure trigger payloads expose a top-level ``calibration_inputs`` block.
+
+    Older discovery / nomination rows only kept clause ``matched_values`` (for
+    example ``ml.rolling.prob_next_15``) and nested ``source_input``. Dual-track
+    calibration needs ``ml.rolling.prob_to90`` beside ``bot.prob_to90``.
+    """
+
+    payload = dict(_mapping(input_data))
+    source_input = dict(_mapping(payload.get("source_input")))
+    source_calibration = _mapping(source_input.get("calibration_inputs"))
+    source_matched = _mapping(source_input.get("matched_values"))
+    top_calibration = _mapping(payload.get("calibration_inputs"))
+    top_matched = _mapping(payload.get("matched_values"))
+    from_features = calibration_inputs_from_feature_values(_mapping(feature_values))
+    merged = merge_calibration_inputs(
+        top_calibration,
+        source_calibration,
+        from_features,
+        top_matched,
+        source_matched,
+    )
+    if merged:
+        payload["calibration_inputs"] = merged
+        if source_input:
+            source_merged = merge_calibration_inputs(source_calibration, merged)
+            source_input["calibration_inputs"] = source_merged
+            payload["source_input"] = source_input
+    return payload
+
+
+def rolling_ml_probs_from_prediction_record(
+    prediction: Mapping[str, Any] | None,
+) -> dict[str, float]:
+    """Extract rolling-ML calibration probs from one shadow prediction record."""
+
+    payload = _mapping(prediction)
+    record_type = str(payload.get("record_type") or "").strip()
+    if record_type and record_type != "shadow_ml_rolling_prediction":
+        return {}
+    predictions = _mapping(payload.get("predictions"))
+    out: dict[str, float] = {}
+    for feature, target_name in (
+        ("ml.rolling.prob_to90", "to90"),
+        ("ml.rolling.prob_next_15", "next15"),
+    ):
+        target = _mapping(predictions.get(target_name))
+        if str(target.get("status") or "").lower() != "ok":
+            continue
+        if target.get("production_applied") is True:
+            continue
+        prob = _finite(target.get("calibrated_probability_pct"))
+        if prob is not None:
+            out[feature] = float(prob)
+    return out
+
+
+def enrich_calibration_inputs_from_rolling_prediction(
+    input_data: Mapping[str, Any] | None,
+    prediction: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Fill missing ML calibration fields from a rolling shadow prediction."""
+
+    normalized = normalize_trigger_calibration_inputs(input_data)
+    ml_probs = rolling_ml_probs_from_prediction_record(prediction)
+    if not ml_probs:
+        return normalized
+    return normalize_trigger_calibration_inputs(
+        normalized,
+        feature_values=ml_probs,
+    )
 
 
 def extract_prob_feature(
@@ -834,6 +934,7 @@ def apply_dual_prob_threshold_gates(
 
 
 __all__ = [
+    "CALIBRATION_INPUT_FEATURES",
     "DEFAULT_LCB_Z",
     "PROB_THRESHOLD_CALIBRATION_VERSION",
     "PROB_THRESHOLD_DUAL_VERSION",
@@ -848,13 +949,17 @@ __all__ = [
     "calibrate_publication_min_prob",
     "calibration_inputs_from_feature_values",
     "calibration_summary_row",
+    "enrich_calibration_inputs_from_rolling_prediction",
     "extract_bot_prob_to90",
     "extract_prob_feature",
     "extract_rolling_ml_prob_to90",
     "hit_rate_lcb",
     "iter_threshold_grid",
+    "merge_calibration_inputs",
+    "normalize_trigger_calibration_inputs",
     "publication_track_calibration",
     "rolling_ml_prob_from_prediction",
+    "rolling_ml_probs_from_prediction_record",
     "shadow_track_calibration",
     "slim_dual_calibration_for_cache",
     "summarize_dual_shadow_comparison",
