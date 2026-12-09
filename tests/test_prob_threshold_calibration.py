@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+
 from wide_research.prob_threshold_calibration import (
     ProbThresholdCalibrationPolicy,
+    apply_bot_drought_relief,
     apply_dual_prob_threshold_gates,
     apply_publication_prob_gate,
     calibrate_dual_publication_floors,
@@ -314,3 +317,247 @@ def test_slim_cache_keeps_selected_floor_and_drops_grid() -> None:
         "sample_count_with_prob"
     ]
     assert "grid" not in row["tracks"]["bot"]
+
+
+def _timed_sample(
+    *,
+    bot_prob: float,
+    ml_prob: float,
+    won: bool,
+    triggered_at: datetime,
+) -> dict:
+    return {
+        "calibration_inputs": {
+            "bot.prob_to90": bot_prob,
+            "ml.rolling.prob_to90": ml_prob,
+        },
+        "outcome_status": "win" if won else "loss",
+        "triggered_at_utc": triggered_at.isoformat().replace("+00:00", "Z"),
+    }
+
+
+def test_drought_relief_steps_down_live_bot_floor_for_telegram() -> None:
+    """When recent volume at the LCB floor is starved, ease bot for Telegram."""
+
+    now = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
+    # Historical dense pocket that LCB+hysteresis locks at 83.0.
+    historical: list[dict] = []
+    for _ in range(50):
+        historical.append(
+            _timed_sample(
+                bot_prob=80.0,
+                ml_prob=80.0,
+                won=False,
+                triggered_at=now - timedelta(days=20),
+            )
+        )
+    for _ in range(100):
+        historical.append(
+            _timed_sample(
+                bot_prob=83.0,
+                ml_prob=84.0,
+                won=True,
+                triggered_at=now - timedelta(days=15),
+            )
+        )
+    for _ in range(10):
+        historical.append(
+            _timed_sample(
+                bot_prob=83.0,
+                ml_prob=84.0,
+                won=False,
+                triggered_at=now - timedelta(days=14),
+            )
+        )
+    # Recent window: combination fires exist around 82.0–82.5, none at >=83.
+    recent: list[dict] = []
+    for idx in range(6):
+        recent.append(
+            _timed_sample(
+                bot_prob=82.5,
+                ml_prob=82.5,
+                won=True,
+                triggered_at=now - timedelta(hours=6 + idx),
+            )
+        )
+    samples = historical + recent
+    policy = ProbThresholdCalibrationPolicy(
+        min_resolved=40,
+        min_threshold=80.0,
+        max_threshold=86.0,
+        grid_step=0.5,
+        # Sticky champion floor (as in production) until drought eases it.
+        hysteresis_lcb_eps=0.20,
+        require_improvement_vs_baseline=False,
+        drought_relief_enabled=True,
+        drought_window_days=3.0,
+        drought_min_signals=3,
+        drought_max_step_down=1.0,
+        drought_max_lcb_drop=0.05,
+    )
+    dual = calibrate_dual_publication_floors(
+        samples,
+        policy=policy,
+        previous={
+            "active": True,
+            "selected_threshold": 83.0,
+            "tracks": {
+                "bot": {"active": True, "selected_threshold": 83.0},
+                "rolling_ml": {"active": True, "selected_threshold": 84.0},
+            },
+        },
+        calibrated_at_utc=now.isoformat().replace("+00:00", "Z"),
+        now=now,
+        volume_samples=samples,
+    )
+    assert dual["tracks"]["bot"]["drought_relief"]["applied"] is True
+    assert dual["selection_reason"] == "drought_relief_step_down"
+    # One step within max_step_down; prefer least aggressive restore.
+    assert dual["selected_threshold"] == 82.5
+    assert dual["drought_relief"]["lcb_selected_threshold"] == 83.0
+    # Shadow ML track is untouched by drought relief.
+    assert dual["tracks"]["rolling_ml"].get("drought_relief") is None
+    assert dual["tracks"]["rolling_ml"]["selection_reason"] != "drought_relief_step_down"
+
+    # Telegram gate uses the relieved bot floor immediately.
+    blocked_before = apply_publication_prob_gate(
+        combination_allow=True,
+        bot_prob_to90=82.5,
+        calibration={
+            "active": True,
+            "selected_threshold": 83.0,
+        },
+    )
+    assert blocked_before["allow"] is False
+    allowed_after = apply_dual_prob_threshold_gates(
+        combination_allow=True,
+        bot_prob_to90=82.5,
+        rolling_ml_prob_to90=82.5,
+        calibration=dual,
+    )
+    assert allowed_after["allow"] is True
+    assert allowed_after["selected_threshold"] == 82.5
+
+
+def test_drought_relief_skipped_without_timestamps() -> None:
+    samples = (
+        _samples_at(80.0, wins=40, losses=20)
+        + _samples_at(83.0, wins=90, losses=8)
+    )
+    policy = ProbThresholdCalibrationPolicy(
+        min_resolved=40,
+        min_threshold=80.0,
+        max_threshold=86.0,
+        grid_step=1.0,
+        hysteresis_lcb_eps=0.0,
+        require_improvement_vs_baseline=False,
+        drought_relief_enabled=True,
+        drought_min_signals=3,
+    )
+    dual = calibrate_dual_publication_floors(
+        [
+            {
+                "calibration_inputs": {
+                    "bot.prob_to90": prob,
+                    "ml.rolling.prob_to90": prob,
+                },
+                "outcome_status": "win" if won else "loss",
+            }
+            for prob, won in samples
+        ],
+        policy=policy,
+    )
+    assert dual["drought_relief"]["applied"] is False
+    assert dual["drought_relief"]["reason"] == "no_timed_volume_events"
+
+
+def test_drought_relief_respects_lcb_drop_guard() -> None:
+    now = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
+    samples: list[dict] = []
+    # Strong high floor.
+    for _ in range(80):
+        samples.append(
+            _timed_sample(
+                bot_prob=84.0,
+                ml_prob=84.0,
+                won=True,
+                triggered_at=now - timedelta(days=10),
+            )
+        )
+    for _ in range(5):
+        samples.append(
+            _timed_sample(
+                bot_prob=84.0,
+                ml_prob=84.0,
+                won=False,
+                triggered_at=now - timedelta(days=9),
+            )
+        )
+    # Weaker lower band would crush LCB if eased.
+    for _ in range(40):
+        samples.append(
+            _timed_sample(
+                bot_prob=83.0,
+                ml_prob=83.0,
+                won=False,
+                triggered_at=now - timedelta(days=8),
+            )
+        )
+    for _ in range(40):
+        samples.append(
+            _timed_sample(
+                bot_prob=83.0,
+                ml_prob=83.0,
+                won=True,
+                triggered_at=now - timedelta(days=8),
+            )
+        )
+    # Recent silence at 84.
+    for idx in range(4):
+        samples.append(
+            _timed_sample(
+                bot_prob=83.0,
+                ml_prob=83.0,
+                won=True,
+                triggered_at=now - timedelta(hours=2 + idx),
+            )
+        )
+    policy = ProbThresholdCalibrationPolicy(
+        min_resolved=40,
+        min_threshold=82.0,
+        max_threshold=86.0,
+        grid_step=1.0,
+        hysteresis_lcb_eps=0.0,
+        require_improvement_vs_baseline=False,
+        drought_relief_enabled=True,
+        drought_window_days=3.0,
+        drought_min_signals=3,
+        drought_max_step_down=1.0,
+        drought_max_lcb_drop=0.01,
+    )
+    dual = calibrate_dual_publication_floors(
+        samples,
+        policy=policy,
+        previous={
+            "tracks": {
+                "bot": {"active": True, "selected_threshold": 84.0},
+            }
+        },
+        now=now,
+        volume_samples=samples,
+    )
+    assert dual["tracks"]["bot"]["drought_relief"]["applied"] is False
+    assert dual["tracks"]["bot"]["drought_relief"]["reason"] == "no_safe_lcb_step"
+
+
+def test_apply_bot_drought_relief_disabled() -> None:
+    track = {
+        "active": True,
+        "selected_threshold": 83.0,
+        "selected": {"threshold": 83.0, "lcb": 0.8, "eligible": True},
+        "prob_feature": "bot.prob_to90",
+    }
+    policy = ProbThresholdCalibrationPolicy(drought_relief_enabled=False)
+    out = apply_bot_drought_relief(track, samples=[], policy=policy)
+    assert out["drought_relief"]["reason"] == "disabled"
+    assert out["selected_threshold"] == 83.0

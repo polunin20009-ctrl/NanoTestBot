@@ -1117,21 +1117,26 @@ class AutomaticChampionController:
 
     def _calibration_samples_for_phase(
         self, phase_id: str
-    ) -> list[dict[str, Any]]:
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Return (resolved LCB samples, timed volume rows including pending)."""
+
         samples: list[dict[str, Any]] = []
+        volume_rows: list[dict[str, Any]] = []
         for trigger in self.store.list_triggers(phase_id=phase_id):
             status = str(trigger.get("latest_outcome_status") or "")
-            if status not in {"win", "loss"}:
-                continue
             payload = dict(_mapping(trigger.get("input")))
             payload["outcome_status"] = status
+            payload["triggered_at_utc"] = trigger.get("triggered_at_utc")
             if (
                 extract_bot_prob_to90(payload) is None
                 and extract_rolling_ml_prob_to90(payload) is None
             ):
                 continue
-            samples.append(payload)
-        return samples
+            # Pending still counts for Telegram drought volume.
+            volume_rows.append(payload)
+            if status in {"win", "loss"}:
+                samples.append(payload)
+        return samples, volume_rows
 
     def _calibrate_rule_prob_threshold(
         self,
@@ -1146,7 +1151,7 @@ class AutomaticChampionController:
             if previous is not None
             else self.active_prob_threshold_calibration(rule_id=rule_id)
         )
-        samples = self._calibration_samples_for_phase(phase_id)
+        samples, volume_rows = self._calibration_samples_for_phase(phase_id)
         return calibrate_dual_publication_floors(
             samples,
             policy=self.prob_threshold_policy,
@@ -1154,6 +1159,8 @@ class AutomaticChampionController:
             calibrated_at_utc=_utc_iso(now),
             rule_id=rule_id,
             phase_id=phase_id,
+            volume_samples=volume_rows,
+            now=now,
         )
 
     def _calibrate_all_candidate_prob_thresholds(

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping, Optional, Sequence
 
 from .lifecycle import wilson_interval
@@ -65,6 +66,14 @@ class ProbThresholdCalibrationPolicy:
     # by at least this absolute amount (hit-rate fraction).
     hysteresis_lcb_eps: float = 0.005
     require_improvement_vs_baseline: bool = True
+    # Live bot-track relief when the current floor starves Telegram volume.
+    drought_relief_enabled: bool = True
+    drought_window_days: float = 3.0
+    drought_min_signals: int = 3
+    drought_max_step_down: float = 1.0
+    # When easing the floor, historical LCB may drop by at most this amount
+    # versus the LCB-selected floor (absolute hit-rate fraction).
+    drought_max_lcb_drop: float = 0.02
 
     def __post_init__(self) -> None:
         if self.version != PROB_THRESHOLD_CALIBRATION_VERSION:
@@ -83,6 +92,25 @@ class ProbThresholdCalibrationPolicy:
             raise ValueError("min_threshold cannot exceed max_threshold")
         if not math.isfinite(self.hysteresis_lcb_eps) or self.hysteresis_lcb_eps < 0.0:
             raise ValueError("hysteresis_lcb_eps must be finite and >= 0")
+        if type(self.drought_relief_enabled) is not bool:
+            raise ValueError("drought_relief_enabled must be a bool")
+        if (
+            not math.isfinite(self.drought_window_days)
+            or self.drought_window_days <= 0.0
+        ):
+            raise ValueError("drought_window_days must be a positive finite number")
+        if type(self.drought_min_signals) is not int or self.drought_min_signals < 0:
+            raise ValueError("drought_min_signals must be an int >= 0")
+        if (
+            not math.isfinite(self.drought_max_step_down)
+            or self.drought_max_step_down <= 0.0
+        ):
+            raise ValueError("drought_max_step_down must be a positive finite number")
+        if (
+            not math.isfinite(self.drought_max_lcb_drop)
+            or self.drought_max_lcb_drop < 0.0
+        ):
+            raise ValueError("drought_max_lcb_drop must be finite and >= 0")
 
     def manifest(self) -> dict[str, Any]:
         return asdict(self)
@@ -421,6 +449,232 @@ def _normalize_outcome_samples(
     return normalized, ignored
 
 
+def _coerce_utc(value: Any) -> Optional[datetime]:
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _volume_prob_events(
+    samples: Sequence[Mapping[str, Any]] | Sequence[tuple[Any, Any]],
+    *,
+    prob_feature: str,
+) -> list[tuple[datetime, float]]:
+    """Timed probability events for drought volume (includes pending)."""
+
+    events: list[tuple[datetime, float]] = []
+    for row in samples:
+        if not isinstance(row, Mapping):
+            continue
+        ts = _coerce_utc(
+            row.get("triggered_at_utc")
+            or row.get("triggered_at")
+            or row.get("created_at_utc")
+        )
+        if ts is None:
+            continue
+        prob = extract_prob_feature(row, prob_feature)
+        if prob is None and prob_feature == "bot.prob_to90":
+            prob = _finite(row.get("prob_to90"))
+        if prob is None:
+            continue
+        events.append((ts, float(prob)))
+    return events
+
+
+def _recent_pass_count(
+    events: Sequence[tuple[datetime, float]],
+    *,
+    threshold: float,
+    now: datetime,
+    window_days: float,
+) -> int:
+    start = now - timedelta(days=float(window_days))
+    return sum(
+        1
+        for ts, prob in events
+        if ts >= start and prob + 1e-12 >= float(threshold)
+    )
+
+
+def _step_down_candidates(
+    current: float,
+    policy: ProbThresholdCalibrationPolicy,
+) -> tuple[float, ...]:
+    """Grid floors strictly below ``current`` within ``drought_max_step_down``."""
+
+    floor = float(current) - float(policy.drought_max_step_down)
+    candidates = [
+        threshold
+        for threshold in iter_threshold_grid(policy)
+        if threshold + 1e-12 < float(current)
+        and threshold + 1e-12 >= floor
+    ]
+    # Highest first: ease as little as needed per calibration cycle.
+    return tuple(sorted(candidates, reverse=True))
+
+
+def apply_bot_drought_relief(
+    track: Mapping[str, Any],
+    *,
+    samples: Sequence[Mapping[str, Any]] | Sequence[tuple[Any, Any]],
+    policy: ProbThresholdCalibrationPolicy,
+    volume_samples: Sequence[Mapping[str, Any]] | None = None,
+    now: Optional[datetime] = None,
+    prob_feature: str = "bot.prob_to90",
+) -> dict[str, Any]:
+    """Ease the live bot floor when recent Telegram volume is starved.
+
+    Runs after LCB + hysteresis. Never raises the floor. Shadow tracks should
+    not call this — only the publication bot track feeds Telegram.
+    """
+
+    body = dict(_mapping(track))
+    feature_name = str(
+        body.get("prob_feature") or prob_feature or "bot.prob_to90"
+    ).strip() or "bot.prob_to90"
+    if isinstance(now, datetime):
+        now_utc = (
+            now.replace(tzinfo=timezone.utc)
+            if now.tzinfo is None
+            else now.astimezone(timezone.utc)
+        )
+    else:
+        now_utc = datetime.now(timezone.utc)
+
+    relief: dict[str, Any] = {
+        "enabled": bool(policy.drought_relief_enabled),
+        "applied": False,
+        "reason": "not_evaluated",
+        "window_days": float(policy.drought_window_days),
+        "min_signals": int(policy.drought_min_signals),
+        "max_step_down": float(policy.drought_max_step_down),
+        "max_lcb_drop": float(policy.drought_max_lcb_drop),
+        "evaluated_at_utc": now_utc.isoformat().replace("+00:00", "Z"),
+        "lcb_selected_threshold": body.get("selected_threshold"),
+        "recent_pass_count": None,
+        "relieved_threshold": None,
+    }
+
+    if not policy.drought_relief_enabled:
+        relief["reason"] = "disabled"
+        body["drought_relief"] = relief
+        return body
+
+    if not bool(body.get("active")):
+        relief["reason"] = "calibration_inactive"
+        body["drought_relief"] = relief
+        return body
+
+    current = _finite(body.get("selected_threshold"))
+    if current is None:
+        relief["reason"] = "no_selected_threshold"
+        body["drought_relief"] = relief
+        return body
+
+    volume_source: Sequence[Any]
+    if volume_samples is not None:
+        volume_source = volume_samples
+    else:
+        volume_source = samples
+    events = _volume_prob_events(volume_source, prob_feature=feature_name)
+    if not events:
+        relief["reason"] = "no_timed_volume_events"
+        body["drought_relief"] = relief
+        return body
+
+    recent = _recent_pass_count(
+        events,
+        threshold=current,
+        now=now_utc,
+        window_days=policy.drought_window_days,
+    )
+    relief["recent_pass_count"] = int(recent)
+    if recent >= int(policy.drought_min_signals):
+        relief["reason"] = "volume_ok"
+        body["drought_relief"] = relief
+        return body
+
+    normalized, _ignored = _normalize_outcome_samples(
+        samples, prob_feature=feature_name
+    )
+    selected_payload = _mapping(body.get("selected"))
+    selected_lcb = _finite(selected_payload.get("lcb"))
+    candidates = _step_down_candidates(current, policy)
+    if not candidates:
+        relief["reason"] = "no_step_down_candidate"
+        body["drought_relief"] = relief
+        return body
+
+    chosen: Optional[ThresholdScore] = None
+    chosen_recent = 0
+    for threshold in candidates:
+        score = _score_threshold(
+            threshold=threshold, samples=normalized, policy=policy
+        )
+        if not score.eligible or score.lcb is None:
+            continue
+        if selected_lcb is not None and float(score.lcb) + 1e-15 < (
+            float(selected_lcb) - float(policy.drought_max_lcb_drop)
+        ):
+            continue
+        recent_at = _recent_pass_count(
+            events,
+            threshold=threshold,
+            now=now_utc,
+            window_days=policy.drought_window_days,
+        )
+        # Prefer the highest floor that restores the volume guard; otherwise
+        # keep scanning for any safe step (applied once per reconcile).
+        if chosen is None:
+            chosen = score
+            chosen_recent = recent_at
+        if recent_at >= int(policy.drought_min_signals):
+            chosen = score
+            chosen_recent = recent_at
+            break
+
+    if chosen is None or chosen.threshold is None:
+        relief["reason"] = "no_safe_lcb_step"
+        body["drought_relief"] = relief
+        return body
+
+    relief.update(
+        {
+            "applied": True,
+            "reason": "drought_step_down",
+            "relieved_threshold": chosen.threshold,
+            "recent_pass_count_after": int(chosen_recent),
+            "lcb_before": selected_lcb,
+            "lcb_after": chosen.lcb,
+        }
+    )
+    body["selected_threshold"] = chosen.threshold
+    body["selected"] = chosen.as_dict()
+    body["selection_reason"] = "drought_relief_step_down"
+    body["active"] = True
+    body["drought_relief"] = relief
+    body["checksum"] = canonical_hash(
+        {key: value for key, value in body.items() if key != "checksum"}
+    )
+    return body
+
+
 def calibrate_publication_min_prob(
     samples: Sequence[Mapping[str, Any]] | Sequence[tuple[Any, Any]],
     *,
@@ -709,8 +963,15 @@ def calibrate_dual_publication_floors(
     rule_id: Optional[str] = None,
     phase_id: Optional[str] = None,
     publication_track: str = PUBLICATION_TRACK,
+    volume_samples: Sequence[Mapping[str, Any]] | None = None,
+    now: Optional[datetime] = None,
 ) -> dict[str, Any]:
-    """Calibrate bot (live) and rolling-ML (shadow) floors side by side."""
+    """Calibrate bot (live) and rolling-ML (shadow) floors side by side.
+
+    After LCB + hysteresis, the live bot track may ease one grid step when
+    recent timed volume at the selected floor is below ``drought_min_signals``.
+    That relieved ``selected_threshold`` is what Telegram publication uses.
+    """
 
     if publication_track != PUBLICATION_TRACK:
         raise ValueError("only the bot publication track is supported")
@@ -727,6 +988,25 @@ def calibrate_dual_publication_floors(
             prob_feature=feature,
             track_id=track_id,
         )
+
+    now_utc = None
+    if isinstance(now, datetime):
+        now_utc = (
+            now.replace(tzinfo=timezone.utc)
+            if now.tzinfo is None
+            else now.astimezone(timezone.utc)
+        )
+    elif calibrated_at_utc:
+        now_utc = _coerce_utc(calibrated_at_utc)
+
+    tracks[PUBLICATION_TRACK] = apply_bot_drought_relief(
+        tracks[PUBLICATION_TRACK],
+        samples=samples,
+        volume_samples=volume_samples,
+        policy=policy,
+        now=now_utc,
+        prob_feature=TRACK_FEATURES[PUBLICATION_TRACK],
+    )
 
     comparison = summarize_dual_shadow_comparison(
         samples,
@@ -746,6 +1026,7 @@ def calibrate_dual_publication_floors(
         "shadow_tracks": list(SHADOW_TRACKS),
         "tracks": tracks,
         "shadow_comparison": comparison,
+        "drought_relief": _mapping(publication.get("drought_relief")),
         # Backward-compatible aliases for the live publication gate.
         "active": bool(publication.get("active")),
         "selected_threshold": publication.get("selected_threshold"),
@@ -811,6 +1092,9 @@ def calibration_summary_row(
             "baseline": track_payload.get("baseline"),
         }
     comparison = _mapping(payload.get("shadow_comparison"))
+    drought = _mapping(payload.get("drought_relief")) or _mapping(
+        publication.get("drought_relief")
+    )
     return {
         "rule_id": payload.get("rule_id"),
         "phase_id": payload.get("phase_id"),
@@ -820,6 +1104,13 @@ def calibration_summary_row(
         "sample_count_with_prob": payload.get("sample_count_with_prob"),
         "baseline": publication.get("baseline") or payload.get("baseline"),
         "tracks": tracks_out,
+        "drought_relief": {
+            "applied": bool(drought.get("applied")),
+            "reason": drought.get("reason"),
+            "recent_pass_count": drought.get("recent_pass_count"),
+            "lcb_selected_threshold": drought.get("lcb_selected_threshold"),
+            "relieved_threshold": drought.get("relieved_threshold"),
+        },
         "shadow_comparison": {
             "comparable_resolved": comparison.get("comparable_resolved"),
             "overlap": comparison.get("overlap"),
@@ -943,6 +1234,7 @@ __all__ = [
     "TRACK_FEATURES",
     "ProbThresholdCalibrationPolicy",
     "ThresholdScore",
+    "apply_bot_drought_relief",
     "apply_dual_prob_threshold_gates",
     "apply_publication_prob_gate",
     "calibrate_dual_publication_floors",
