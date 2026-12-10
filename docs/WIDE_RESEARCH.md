@@ -311,7 +311,7 @@ After LCB + hysteresis, the **live bot track** may apply drought relief so
 Telegram is not stuck on a sticky high floor when high probabilities disappear:
 
 - window: last `drought_window_days` (default 3)
-- trigger: fewer than `drought_min_signals` (default 3) timed triggers with
+- trigger: fewer than `drought_min_signals` (default 5) timed triggers with
   `bot.prob_to90 >=` the LCB-selected floor (pending counts for volume)
 - action: ease at most one grid step within `drought_max_step_down` (default 1.0)
 - guard: the eased floor must stay eligible (`min_resolved`) and its historical

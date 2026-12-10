@@ -69,7 +69,7 @@ class ProbThresholdCalibrationPolicy:
     # Live bot-track relief when the current floor starves Telegram volume.
     drought_relief_enabled: bool = True
     drought_window_days: float = 3.0
-    drought_min_signals: int = 3
+    drought_min_signals: int = 5
     drought_max_step_down: float = 1.0
     # When easing the floor, historical LCB may drop by at most this amount
     # versus the LCB-selected floor (absolute hit-rate fraction).
