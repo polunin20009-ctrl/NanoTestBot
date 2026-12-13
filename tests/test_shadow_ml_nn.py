@@ -1,0 +1,114 @@
+from __future__ import annotations
+
+import json
+
+from shadow_ml import model as core
+from shadow_ml.nn_model import (
+    NN_ALGORITHM_VERSION,
+    NN_ARTIFACT_TYPE,
+    ShadowNNTrainingKnobs,
+    predict_shadow_nn,
+    train_shadow_nn_model,
+)
+from tests.test_shadow_ml_model import _observation, _small_config, _training_rows
+
+
+def _nn_config(**overrides) -> core.ShadowMLConfig:
+    values = {
+        "readiness_min_logloss_improvement": 0.0,
+        "readiness_min_brier_improvement": 0.0,
+        "max_epochs": 40,
+    }
+    values.update(overrides)
+    return _small_config(**values)
+
+
+def _nn_knobs(**overrides) -> ShadowNNTrainingKnobs:
+    values = {"hidden_size": 4}
+    values.update(overrides)
+    return ShadowNNTrainingKnobs(**values)
+
+
+def test_nn_trains_deterministic_artifact_and_predicts() -> None:
+    rows = _training_rows(20)
+    config = _nn_config()
+    now = "2026-03-01T00:00:00+00:00"
+
+    knobs = _nn_knobs()
+    first = train_shadow_nn_model(rows, config=config, knobs=knobs, now=now)
+    second = train_shadow_nn_model(rows, config=config, knobs=knobs, now=now)
+
+    assert first == second
+    json.dumps(first, allow_nan=False)
+    assert first["artifact_type"] == NN_ARTIFACT_TYPE
+    assert first["algorithm_version"] == NN_ALGORITHM_VERSION
+    assert first["production_applied"] is False
+    assert len(first["checksum_sha256"]) == 64
+
+    for target in core.TARGET_NAMES:
+        target_model = first["targets"][target]
+        assert target_model["trained"] is True
+        assert target_model["model"]["kind"] == "residual_mlp"
+        assert target_model["production_applied"] is False
+
+    observation = _observation(99, next15=True, to90=True)
+    prediction = predict_shadow_nn(first, observation)
+    assert prediction["production_applied"] is False
+    assert prediction["status"] in {"ok", "partial"}
+    for target in core.TARGET_NAMES:
+        payload = prediction["targets"][target]
+        assert payload["status"] == "ok"
+        assert payload["calibrated_probability_pct"] is not None
+
+
+def test_zero_output_weights_stay_near_baseline_probability() -> None:
+    observation = _observation(3, next15=True, to90=True)
+    artifact = {
+        "artifact_type": NN_ARTIFACT_TYPE,
+        "artifact_role": "nn_challenger",
+        "feature_profile": "incumbent_features_v1",
+        "schema_version": core.ARTIFACT_SCHEMA_VERSION,
+        "algorithm_version": NN_ALGORITHM_VERSION,
+        "feature_schema_version": core.FEATURE_SCHEMA_VERSION,
+        "model_id": "shadow_ml_nn:test",
+        "training_contract": {
+            "key": core.LEGACY_FEATURE_CONTRACT_KEY,
+            "payload": {"kind": "legacy_or_missing"},
+        },
+        "config": {"probability_epsilon": 1e-4},
+        "targets": {},
+    }
+    trained = train_shadow_nn_model(
+        _training_rows(20),
+        config=_nn_config(max_epochs=1),
+        knobs=_nn_knobs(hidden_size=2),
+        now="2026-03-01T00:00:00+00:00",
+    )
+    for target in core.TARGET_NAMES:
+        target_block = trained["targets"][target]
+        model_payload = target_block["model"]
+        model_payload["output_weights"] = [0.0] * int(model_payload["hidden_size"])
+        model_payload["intercept"] = 0.0
+        artifact["targets"][target] = {
+            **target_block,
+            "trained": True,
+            "status": "offline_ready",
+            "model": model_payload,
+            "calibration": {
+                "status": "identity",
+                "slope": 1.0,
+                "intercept": 0.0,
+            },
+        }
+    artifact = core._with_checksum(artifact)
+
+    prediction = predict_shadow_nn(artifact, observation)
+    to90 = prediction["targets"]["to90"]
+    assert to90["status"] == "ok"
+    assert (
+        abs(
+            float(to90["raw_probability_pct"])
+            - float(to90["base_probability_pct"])
+        )
+        < 0.5
+    )

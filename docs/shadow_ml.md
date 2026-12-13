@@ -75,6 +75,24 @@ candidate staging files, and durable outputs:
 - feature profile `rolling_5m10m_v1`;
 - artifact role `rolling_challenger`.
 
+## Residual MLP challenger (shadow only)
+
+A third parallel track tests a tiny standard-library neural network on the
+same incumbent feature contract as `residual_logistic_stdlib_v1`. Algorithm
+family: `residual_mlp_stdlib_v1`. The production probability remains the logit
+offset; with zero output weights the network collapses to the current bot.
+
+Outputs:
+
+- `stats/shadow_ml_nn_model.json`;
+- `data/shadow_ml_nn_predictions.jsonl`;
+- feature profile `incumbent_features_v1`;
+- artifact role `nn_challenger`.
+
+Enable with `ENABLE_SHADOW_ML_NN_CHALLENGER=true` (default). Training is manual
+via `scripts/train_shadow_nn.py` until auto-retrain is added. Predictions never
+change Telegram or publication (`production_applied=false`).
+
 It requires a previously frozen rolling block with the supported schema and
 `production_applied=false`. A row is not accepted when that whole block is
 missing or incompatible. A missing individual 5- or 10-minute window remains

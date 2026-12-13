@@ -75,6 +75,9 @@ from signal_reputation import (
     save_reputation_model,
 )
 from shadow_ml import (
+    NN_ARTIFACT_ROLE,
+    NN_ARTIFACT_TYPE,
+    NN_FEATURE_PROFILE,
     ROLLING_ARTIFACT_ROLE,
     ROLLING_ARTIFACT_TYPE,
     DEFAULT_ROLLING_TRAIN_LOOKBACK_DAYS,
@@ -84,12 +87,14 @@ from shadow_ml import (
     load_model as load_shadow_ml_model_file,
     prediction_input_fingerprint,
     predict_shadow,
+    predict_shadow_nn,
     predict_shadow_rolling,
     rolling_prediction_input_fingerprint,
     save_model as save_shadow_ml_model_file,
     summarize_training_data as summarize_shadow_ml_training_data,
     summarize_rolling_training_data as summarize_shadow_rolling_training_data,
     train_shadow_model,
+    train_shadow_nn_model,
     train_shadow_rolling_model,
 )
 from shadow_ml.rolling import (
@@ -709,6 +714,9 @@ ENABLE_SHADOW_ML = _parse_env_bool("ENABLE_SHADOW_ML", True)
 ENABLE_SHADOW_ML_ROLLING_CHALLENGER = _parse_env_bool(
     "ENABLE_SHADOW_ML_ROLLING_CHALLENGER", True
 )
+ENABLE_SHADOW_ML_NN_CHALLENGER = _parse_env_bool(
+    "ENABLE_SHADOW_ML_NN_CHALLENGER", True
+)
 ENABLE_ROLLING_ML_PRIMARY_PROBABILITY = _parse_env_bool(
     "ENABLE_ROLLING_ML_PRIMARY_PROBABILITY", False
 )
@@ -764,6 +772,23 @@ SHADOW_ML_PREDICTIONS_FILE = os.environ.get(
 SHADOW_ML_ROLLING_PREDICTIONS_FILE = os.environ.get(
     "SHADOW_ML_ROLLING_PREDICTIONS_FILE",
     os.path.join("data", "shadow_ml_rolling_predictions.jsonl"),
+)
+SHADOW_ML_NN_MODEL_FILE = os.environ.get(
+    "SHADOW_ML_NN_MODEL_FILE",
+    os.path.join("stats", "shadow_ml_nn_model.json"),
+)
+SHADOW_ML_NN_PREDICTIONS_FILE = os.environ.get(
+    "SHADOW_ML_NN_PREDICTIONS_FILE",
+    os.path.join("data", "shadow_ml_nn_predictions.jsonl"),
+)
+SHADOW_ML_NN_PREDICTION_ROTATE_MAX_BYTES = max(
+    0,
+    int(
+        os.environ.get(
+            "SHADOW_ML_NN_PREDICTION_ROTATE_MAX_BYTES",
+            str(50 * 1024 * 1024),
+        )
+    ),
 )
 SHADOW_ML_PREDICTION_ROTATE_MAX_BYTES = max(
     0,
@@ -2189,6 +2214,16 @@ def log_feature_flags() -> None:
         SHADOW_ML_ROLLING_MODEL_FILE,
         SHADOW_ML_ROLLING_PREDICTIONS_FILE,
         SHADOW_ML_ROLLING_PREDICTION_ROTATE_MAX_BYTES,
+    )
+    logger.info(
+        "[SHADOW_ML_NN_CONFIG] enabled=%s challenger_shadow_only=true "
+        "auto_retrain=false feature_profile=%s model_file=%s "
+        "predictions_file=%s rotate_max_bytes=%s",
+        ENABLE_SHADOW_ML_NN_CHALLENGER,
+        NN_FEATURE_PROFILE,
+        SHADOW_ML_NN_MODEL_FILE,
+        SHADOW_ML_NN_PREDICTIONS_FILE,
+        SHADOW_ML_NN_PREDICTION_ROTATE_MAX_BYTES,
     )
     logger.info(
         "[SHADOW_CANDIDATE_CONFIG] enabled=%s shadow_only=true "
@@ -19714,6 +19749,11 @@ _shadow_rolling_model_cache: Dict[str, Any] = {}
 _shadow_rolling_model_cache_path = ""
 _shadow_rolling_model_cache_mtime_ns: Optional[int] = None
 _shadow_rolling_model_last_checked_ts = 0.0
+_shadow_nn_model_lock = threading.RLock()
+_shadow_nn_model_cache: Dict[str, Any] = {}
+_shadow_nn_model_cache_path = ""
+_shadow_nn_model_cache_mtime_ns: Optional[int] = None
+_shadow_nn_model_last_checked_ts = 0.0
 _shadow_ml_retrain_event = threading.Event()
 _shadow_ml_stop = threading.Event()
 _shadow_ml_thread: Optional[threading.Thread] = None
@@ -20231,6 +20271,19 @@ def _shadow_rolling_artifact_is_safe(artifact: Mapping[str, Any]) -> bool:
     return str(probe.get("status") or "") != "invalid_artifact"
 
 
+def _shadow_nn_artifact_is_safe(artifact: Mapping[str, Any]) -> bool:
+    if (
+        not isinstance(artifact, Mapping)
+        or artifact.get("artifact_type") != NN_ARTIFACT_TYPE
+        or artifact.get("artifact_role") != NN_ARTIFACT_ROLE
+        or artifact.get("feature_profile") != NN_FEATURE_PROFILE
+        or bool(artifact.get("production_applied", False))
+    ):
+        return False
+    probe = predict_shadow_nn(artifact, {})
+    return str(probe.get("status") or "") != "invalid_artifact"
+
+
 def _set_shadow_ml_model_cache(
     artifact: Mapping[str, Any],
     *,
@@ -20390,6 +20443,87 @@ def load_shadow_rolling_model_cached(
         artifact = {}
     _set_shadow_rolling_model_cache(artifact, path=active)
     return _shadow_rolling_model_cache
+
+
+def _set_shadow_nn_model_cache(
+    artifact: Mapping[str, Any],
+    *,
+    path: Optional[str] = None,
+) -> None:
+    global _shadow_nn_model_cache
+    global _shadow_nn_model_cache_path
+    global _shadow_nn_model_cache_mtime_ns
+    global _shadow_nn_model_last_checked_ts
+    active = os.path.abspath(path or SHADOW_ML_NN_MODEL_FILE)
+    try:
+        mtime_ns = os.stat(active).st_mtime_ns
+    except OSError:
+        mtime_ns = None
+    with _shadow_nn_model_lock:
+        _shadow_nn_model_cache = copy.deepcopy(dict(artifact))
+        _shadow_nn_model_cache_path = active
+        _shadow_nn_model_cache_mtime_ns = mtime_ns
+        _shadow_nn_model_last_checked_ts = time.monotonic()
+
+
+def invalidate_shadow_nn_model_cache() -> None:
+    global _shadow_nn_model_cache
+    global _shadow_nn_model_cache_path
+    global _shadow_nn_model_cache_mtime_ns
+    global _shadow_nn_model_last_checked_ts
+    with _shadow_nn_model_lock:
+        _shadow_nn_model_cache = {}
+        _shadow_nn_model_cache_path = ""
+        _shadow_nn_model_cache_mtime_ns = None
+        _shadow_nn_model_last_checked_ts = 0.0
+
+
+def load_shadow_nn_model_cached(
+    *,
+    force: bool = False,
+) -> Dict[str, Any]:
+    """Load only the NN challenger artifact into its isolated cache."""
+    global _shadow_nn_model_cache
+    global _shadow_nn_model_cache_path
+    global _shadow_nn_model_cache_mtime_ns
+    global _shadow_nn_model_last_checked_ts
+    if not ENABLE_SHADOW_ML_NN_CHALLENGER:
+        return {}
+    active = os.path.abspath(SHADOW_ML_NN_MODEL_FILE)
+    now_monotonic = time.monotonic()
+    with _shadow_nn_model_lock:
+        same_path = _shadow_nn_model_cache_path == active
+        cache_fresh = (
+            same_path
+            and not force
+            and now_monotonic - _shadow_nn_model_last_checked_ts
+            < float(SHADOW_ML_MODEL_REFRESH_SECONDS)
+        )
+        if cache_fresh:
+            return _shadow_nn_model_cache
+        try:
+            current_mtime_ns = os.stat(active).st_mtime_ns
+        except OSError:
+            current_mtime_ns = None
+        if (
+            same_path
+            and not force
+            and _shadow_nn_model_cache
+            and current_mtime_ns == _shadow_nn_model_cache_mtime_ns
+        ):
+            _shadow_nn_model_last_checked_ts = now_monotonic
+            return _shadow_nn_model_cache
+
+    artifact = load_shadow_ml_model_file(active)
+    if artifact and not _shadow_nn_artifact_is_safe(artifact):
+        logger.error(
+            "[SHADOW_ML_NN_MODEL_INVALID] file=%s "
+            "action=ignore production_unchanged=true",
+            active,
+        )
+        artifact = {}
+    _set_shadow_nn_model_cache(artifact, path=active)
+    return _shadow_nn_model_cache
 
 
 def _shadow_ml_model_age_seconds(
@@ -21275,6 +21409,109 @@ def predict_and_append_shadow_rolling_ml(
     except Exception:
         logger.exception(
             "[SHADOW_ML_ROLLING_PREDICTION_ERROR] "
+            "observation_id=%s production_unchanged=true",
+            observation_id,
+        )
+        return False
+
+
+def predict_and_append_shadow_nn_ml(
+    observation: Mapping[str, Any],
+) -> bool:
+    """Persist a prospective NN challenger prediction in its own journal."""
+    if (
+        not ENABLE_SHADOW_ML_NN_CHALLENGER
+        or not isinstance(observation, Mapping)
+        or str(observation.get("record_type") or "") != "observation"
+        or str(observation.get("stage") or "") != "decision_pipeline"
+    ):
+        return False
+    observation_id = str(
+        observation.get("observation_key")
+        or observation.get("observation_id")
+        or ""
+    )
+    if not observation_id:
+        return False
+    try:
+        artifact = load_shadow_nn_model_cached()
+        if not artifact:
+            return False
+        prediction = predict_shadow_nn(artifact, observation)
+        if (
+            str(prediction.get("status") or "") == "invalid_observation"
+            and str(prediction.get("reason") or "")
+            == "feature_contract_mismatch"
+        ):
+            return False
+        targets = (
+            prediction.get("targets")
+            if isinstance(prediction.get("targets"), dict)
+            else {}
+        )
+        if not any(
+            str((payload or {}).get("status") or "") == "ok"
+            for payload in targets.values()
+            if isinstance(payload, dict)
+        ):
+            return False
+        model_id = str(prediction.get("model_id") or artifact.get("model_id") or "")
+        if not model_id:
+            return False
+        record = {
+            "record_type": "shadow_ml_nn_prediction",
+            "artifact_role": NN_ARTIFACT_ROLE,
+            "feature_profile": NN_FEATURE_PROFILE,
+            "prediction_key": f"nn_prediction:{observation_id}:{model_id}",
+            "observation_id": observation_id,
+            "fixture_id": _safe_int(observation.get("fixture_id"), 0),
+            "observation_created_at_utc": observation.get("created_at_utc"),
+            "created_at_utc": _utc_now_iso(),
+            "minute": _safe_int(observation.get("minute"), 0),
+            "stage": observation.get("stage"),
+            "model_id": model_id,
+            "algorithm_version": prediction.get("algorithm_version")
+            or artifact.get("algorithm_version"),
+            "feature_schema_version": artifact.get("feature_schema_version"),
+            "model_created_at_utc": artifact.get("created_at_utc"),
+            "model_data_cutoff_utc": artifact.get("data_cutoff_utc"),
+            "model_status": artifact.get("status"),
+            "shadow_only": True,
+            "production_applied": False,
+            "prediction_status": prediction.get("status"),
+            "prediction_input_fingerprint": prediction_input_fingerprint(observation),
+            "predictions": copy.deepcopy(targets),
+        }
+        appended = append_shadow_ml_prediction_record(
+            SHADOW_ML_NN_PREDICTIONS_FILE,
+            record,
+            rotate_max_bytes=SHADOW_ML_NN_PREDICTION_ROTATE_MAX_BYTES,
+        )
+        if appended:
+            next15 = (
+                targets.get("next15")
+                if isinstance(targets.get("next15"), dict)
+                else {}
+            )
+            to90 = (
+                targets.get("to90")
+                if isinstance(targets.get("to90"), dict)
+                else {}
+            )
+            logger.info(
+                "[SHADOW_ML_NN_PREDICTION] observation_id=%s fixture_id=%s minute=%s model_id=%s model_status=%s next15=%s to90=%s production_apply=false",
+                observation_id,
+                record["fixture_id"],
+                record["minute"],
+                model_id,
+                artifact.get("status"),
+                next15.get("calibrated_probability_pct"),
+                to90.get("calibrated_probability_pct"),
+            )
+        return bool(appended)
+    except Exception:
+        logger.exception(
+            "[SHADOW_ML_NN_PREDICTION_ERROR] "
             "observation_id=%s production_unchanged=true",
             observation_id,
         )
@@ -25397,6 +25634,7 @@ def persist_observation_and_score_shadow(
         register_observation_rolling_baseline(frozen)
         predict_and_append_shadow_ml(frozen)
         predict_and_append_shadow_rolling_ml(frozen)
+        predict_and_append_shadow_nn_ml(frozen)
         capture_market_benchmark_decision(
             frozen,
             prepared_evidence=market_evidence,

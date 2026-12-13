@@ -29,6 +29,15 @@ from .rolling_model import (
     summarize_rolling_training_data,
     train_shadow_rolling_model,
 )
+from .nn_model import (
+    NN_ALGORITHM_VERSION,
+    NN_ARTIFACT_ROLE,
+    NN_ARTIFACT_TYPE,
+    NN_FEATURE_PROFILE,
+    ShadowNNTrainingKnobs,
+    predict_shadow_nn,
+    train_shadow_nn_model,
+)
 from .champion import CandidateComparison, compare_holdout_metrics, save_candidate
 
 __all__ = [
@@ -55,4 +64,11 @@ __all__ = [
     "summarize_rolling_training_data",
     "train_shadow_model",
     "train_shadow_rolling_model",
+    "NN_ALGORITHM_VERSION",
+    "NN_ARTIFACT_ROLE",
+    "NN_ARTIFACT_TYPE",
+    "NN_FEATURE_PROFILE",
+    "ShadowNNTrainingKnobs",
+    "predict_shadow_nn",
+    "train_shadow_nn_model",
 ]
