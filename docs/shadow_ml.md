@@ -86,7 +86,7 @@ Outputs:
 
 - `stats/shadow_ml_nn_model.json`;
 - `data/shadow_ml_nn_predictions.jsonl`;
-- feature profile `incumbent_features_v1`;
+- feature profile `incumbent_plus_decision_v1`;
 - artifact role `nn_challenger`.
 
 The NN also trains a shadow-only **publish** head (`recommend_publish`). It sees
