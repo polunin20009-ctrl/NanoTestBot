@@ -6,7 +6,9 @@ from shadow_ml import model as core
 from shadow_ml.nn_model import (
     NN_ALGORITHM_VERSION,
     NN_ARTIFACT_TYPE,
+    NN_TARGET_NAMES,
     ShadowNNTrainingKnobs,
+    _publish_feature_values,
     predict_shadow_nn,
     train_shadow_nn_model,
 )
@@ -45,20 +47,29 @@ def test_nn_trains_deterministic_artifact_and_predicts() -> None:
     assert first["production_applied"] is False
     assert len(first["checksum_sha256"]) == 64
 
-    for target in core.TARGET_NAMES:
+    for target in NN_TARGET_NAMES:
         target_model = first["targets"][target]
         assert target_model["trained"] is True
         assert target_model["model"]["kind"] == "residual_mlp"
         assert target_model["production_applied"] is False
 
     observation = _observation(99, next15=True, to90=True)
+    observation["decision"] = {
+        "selected_prob_to90_threshold": 83.0,
+        "threshold_next15": 35.0,
+        "passes_next15": True,
+        "passes_dynamic_to90": False,
+        "final_decision": "BLOCK",
+    }
+    observation["gates"] = {"live_gate_passed": True, "readiness_passed": True}
     prediction = predict_shadow_nn(first, observation)
     assert prediction["production_applied"] is False
     assert prediction["status"] in {"ok", "partial"}
-    for target in core.TARGET_NAMES:
+    for target in NN_TARGET_NAMES:
         payload = prediction["targets"][target]
         assert payload["status"] == "ok"
         assert payload["calibrated_probability_pct"] is not None
+    assert "recommend_publish" in prediction["targets"]["publish"]
 
 
 def test_zero_output_weights_stay_near_baseline_probability() -> None:
@@ -84,7 +95,7 @@ def test_zero_output_weights_stay_near_baseline_probability() -> None:
         knobs=_nn_knobs(hidden_size=2),
         now="2026-03-01T00:00:00+00:00",
     )
-    for target in core.TARGET_NAMES:
+    for target in NN_TARGET_NAMES:
         target_block = trained["targets"][target]
         model_payload = target_block["model"]
         model_payload["output_weights"] = [0.0] * int(model_payload["hidden_size"])
@@ -112,3 +123,28 @@ def test_zero_output_weights_stay_near_baseline_probability() -> None:
         )
         < 0.5
     )
+
+
+def test_publish_features_see_thresholds_not_bot_verdict() -> None:
+    observation = _observation(3, next15=True, to90=True)
+    observation["decision"] = {
+        "selected_prob_to90_threshold": 85.5,
+        "threshold_next15": 35.0,
+        "decision_margin_to90": -4.2,
+        "passes_dynamic_to90": False,
+        "final_decision": "ALLOW",
+        "block_reason": "until_end",
+        "active_publication_allow": True,
+    }
+    observation["telegram"] = {"send_ok": True, "message_id": 99}
+    observation["gates"] = {"live_gate_passed": True, "readiness_passed": True}
+
+    numeric, categorical = _publish_feature_values(observation)
+    assert numeric["decision.selected_prob_to90_threshold"] == 85.5
+    assert numeric["decision.threshold_next15"] == 35.0
+    assert numeric["gates.live_gate_passed"] == 1.0
+    assert "decision.final_decision" not in categorical
+    assert "decision.final_decision" not in numeric
+    assert "decision.block_reason" not in categorical
+    assert not any(key.startswith("telegram") for key in numeric)
+    assert not any(key.startswith("telegram") for key in categorical)

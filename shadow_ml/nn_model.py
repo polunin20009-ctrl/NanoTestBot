@@ -18,8 +18,120 @@ from . import model as core
 
 NN_ARTIFACT_TYPE = "shadow_ml_nn_model"
 NN_ARTIFACT_ROLE = "nn_challenger"
-NN_ALGORITHM_VERSION = "residual_mlp_stdlib_v1"
-NN_FEATURE_PROFILE = "incumbent_features_v1"
+NN_ALGORITHM_VERSION = "residual_mlp_stdlib_v2"
+NN_FEATURE_PROFILE = "incumbent_plus_decision_v1"
+NN_TARGET_NAMES = ("next15", "to90", "publish")
+PUBLISH_TARGET = "publish"
+_PUBLISH_SKIP_KEYS = {
+    "telegram",
+    "outcome",
+    "final_decision",
+    "active_publication_allow",
+    "publication_delivered",
+    "send_ok",
+    "message_id",
+    "block_reason",
+}
+
+
+def _flatten_decision_value(
+    prefix: str,
+    value: Any,
+    numeric: Dict[str, float],
+    categorical: Dict[str, str],
+    *,
+    depth: int = 0,
+) -> None:
+    if depth > 6 or prefix.endswith(".outcome") or prefix.endswith(".telegram"):
+        return
+    if isinstance(value, Mapping):
+        for key, child in value.items():
+            name = str(key or "").strip()
+            if not name or name in _PUBLISH_SKIP_KEYS:
+                continue
+            child_prefix = f"{prefix}.{name}" if prefix else name
+            _flatten_decision_value(
+                child_prefix, child, numeric, categorical, depth=depth + 1
+            )
+        return
+    if isinstance(value, bool):
+        if prefix:
+            numeric[prefix] = float(value)
+        return
+    number = core._finite_float(value)
+    if number is not None:
+        if prefix:
+            numeric[prefix] = number
+        return
+    if isinstance(value, str) and prefix and 0 < len(value) <= 80:
+        categorical[prefix] = value
+
+
+def _publish_feature_values(
+    record: Mapping[str, Any],
+) -> tuple[Dict[str, float], Dict[str, str]]:
+    """Incumbent live features plus frozen decision thresholds and gates.
+
+    Production verdicts (`final_decision`, Telegram delivery) are excluded so
+    the publish head cannot simply copy the live bot.
+    """
+
+    numeric, categorical = core._feature_values(record)
+    for key in (
+        "probabilities",
+        "decision",
+        "gates",
+        "publication_policy",
+        "channel_signal_filter",
+        "legacy_selection_gates",
+        "rescue",
+        "rolling_ml_primary",
+        "wide_research",
+        "market_research",
+    ):
+        _flatten_decision_value(key, record.get(key), numeric, categorical)
+    router = core._as_mapping(core._as_mapping(record.get("decision")).get("wide_research_router"))
+    if router:
+        _flatten_decision_value("router", router, numeric, categorical)
+    return numeric, categorical
+
+
+def _nn_feature_values(
+    record: Mapping[str, Any],
+    target: str,
+) -> tuple[Dict[str, float], Dict[str, str]]:
+    if target == PUBLISH_TARGET:
+        return _publish_feature_values(record)
+    return core._feature_values(record)
+
+
+def _nn_base_probability(
+    record: Mapping[str, Any],
+    target: str,
+) -> Optional[float]:
+    if target == PUBLISH_TARGET:
+        return core._target_base_probability(record, "to90")
+    return core._target_base_probability(record, target)
+
+
+def _nn_target_samples(
+    eligible: Sequence[Mapping[str, Any]],
+    target: str,
+) -> List[Dict[str, Any]]:
+    sample_target = "to90" if target == PUBLISH_TARGET else target
+    return core._build_target_samples(
+        eligible,
+        sample_target,
+        feature_extractor=lambda record: _nn_feature_values(record, target),
+    )
+
+
+def _nn_label_field(target: str) -> str:
+    if target == "next15":
+        return "outcome.goal_within_15"
+    if target == PUBLISH_TARGET:
+        return "outcome.goal_to90_normal_time"
+    return "outcome.goal_to90_normal_time"
 
 
 @dataclass(frozen=True)
@@ -314,11 +426,7 @@ def _train_target_nn(
     )
     result: Dict[str, Any] = {
         "target": target,
-        "label_field": (
-            "outcome.goal_within_15"
-            if target == "next15"
-            else "outcome.goal_to90_normal_time"
-        ),
+        "label_field": _nn_label_field(target),
         "production_applied": False,
         "trained": False,
         "status": "collecting",
@@ -491,7 +599,7 @@ def train_shadow_nn_model(
     knobs: Optional[ShadowNNTrainingKnobs] = None,
     now: Any = None,
 ) -> Dict[str, Any]:
-    """Train a two-target shadow MLP artifact from joined observations."""
+    """Train next15, to90, and shadow publish heads from joined observations."""
 
     selected_config = config or core.ShadowMLConfig()
     if not isinstance(selected_config, core.ShadowMLConfig):
@@ -509,13 +617,13 @@ def train_shadow_nn_model(
     targets = {
         target: _train_target_nn(
             target,
-            core._build_target_samples(eligible, target),
+            _nn_target_samples(eligible, target),
             split,
             selected_config,
             selected_knobs,
             summary,
         )
-        for target in core.TARGET_NAMES
+        for target in NN_TARGET_NAMES
     }
     artifact: Dict[str, Any] = {
         "artifact_type": NN_ARTIFACT_TYPE,
@@ -541,7 +649,7 @@ def train_shadow_nn_model(
         "targets": targets,
         "status": (
             "offline_ready"
-            if all(targets[name]["status"] == "offline_ready" for name in core.TARGET_NAMES)
+            if all(targets[name]["status"] == "offline_ready" for name in NN_TARGET_NAMES)
             else "collecting"
         ),
         "shadow_only": True,
@@ -597,15 +705,15 @@ def predict_shadow_nn(
     except (TypeError, ValueError):
         probability_epsilon = core.ShadowMLConfig().probability_epsilon
 
-    numeric, categorical = core._feature_values(observation)
     target_predictions: Dict[str, Any] = {}
     successful = 0
     trained_targets = 0
-    for target in core.TARGET_NAMES:
+    for target in NN_TARGET_NAMES:
         target_artifact = core._as_mapping(
             core._as_mapping(artifact.get("targets")).get(target)
         )
-        base_probability = core._target_base_probability(observation, target)
+        numeric, categorical = _nn_feature_values(observation, target)
+        base_probability = _nn_base_probability(observation, target)
         if not bool(target_artifact.get("trained")):
             target_predictions[target] = {
                 "status": "not_trained",
@@ -665,7 +773,7 @@ def predict_shadow_nn(
         )
         numeric_spec = core._as_mapping(preprocessor.get("numeric"))
         missing_count = sum(name not in numeric for name in numeric_spec)
-        target_predictions[target] = {
+        payload: Dict[str, Any] = {
             "status": "ok",
             "readiness_status": str(target_artifact.get("status") or "collecting"),
             "base_probability_pct": round(base_probability * 100.0, 6),
@@ -679,9 +787,12 @@ def predict_shadow_nn(
             ),
             "production_applied": False,
         }
+        if target == PUBLISH_TARGET:
+            payload["recommend_publish"] = bool(calibrated_probability >= 0.5)
+        target_predictions[target] = payload
         successful += 1
 
-    if successful == len(core.TARGET_NAMES):
+    if successful == len(NN_TARGET_NAMES):
         status = "ok"
     elif successful:
         status = "partial"

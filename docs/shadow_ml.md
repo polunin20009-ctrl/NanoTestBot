@@ -89,6 +89,14 @@ Outputs:
 - feature profile `incumbent_features_v1`;
 - artifact role `nn_challenger`.
 
+The NN also trains a shadow-only **publish** head (`recommend_publish`). It sees
+frozen decision thresholds and gates (to90 floor, next15 floor, margins, live
+gate, readiness, channel filter, rolling-ML primary, router numbers) plus the
+usual live features. It does **not** see `final_decision`, Telegram delivery, or
+outcomes as features. The label is still whether a goal happened by 90, so the
+head answers “would this have been a good signal?”, not “copy the current bot”.
+Nothing from this head is applied to Telegram.
+
 `ENABLE_SHADOW_ML_NN_CHALLENGER=true` and `SHADOW_ML_NN_AUTO_RETRAIN=true` by
 default: the same shadow-ML daemon trains and refreshes the NN artifact on the
 usual schedule (startup plus periodic scans; not after every outcome unless

@@ -21701,8 +21701,13 @@ def predict_and_append_shadow_nn_ml(
                 if isinstance(targets.get("to90"), dict)
                 else {}
             )
+            publish = (
+                targets.get("publish")
+                if isinstance(targets.get("publish"), dict)
+                else {}
+            )
             logger.info(
-                "[SHADOW_ML_NN_PREDICTION] observation_id=%s fixture_id=%s minute=%s model_id=%s model_status=%s next15=%s to90=%s production_apply=false",
+                "[SHADOW_ML_NN_PREDICTION] observation_id=%s fixture_id=%s minute=%s model_id=%s model_status=%s next15=%s to90=%s publish=%s recommend_publish=%s production_apply=false",
                 observation_id,
                 record["fixture_id"],
                 record["minute"],
@@ -21710,6 +21715,8 @@ def predict_and_append_shadow_nn_ml(
                 artifact.get("status"),
                 next15.get("calibrated_probability_pct"),
                 to90.get("calibrated_probability_pct"),
+                publish.get("calibrated_probability_pct"),
+                publish.get("recommend_publish"),
             )
         return bool(appended)
     except Exception:
