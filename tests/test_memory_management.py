@@ -209,6 +209,33 @@ def test_isolated_ml_parent_never_materializes_history(
         bot.SHADOW_ML_ROLLING_WORKER_MEMORY_LIMIT_MB
     )
 
+    process_calls.clear()
+    nn_artifact = {
+        "artifact_type": bot.NN_ARTIFACT_TYPE,
+        "artifact_role": bot.NN_ARTIFACT_ROLE,
+        "feature_profile": bot.NN_FEATURE_PROFILE,
+        "model_id": "isolated-model",
+        "production_applied": False,
+    }
+    monkeypatch.setattr(bot, "ENABLE_SHADOW_ML_NN_CHALLENGER", True)
+    monkeypatch.setattr(
+        bot,
+        "SHADOW_ML_NN_MODEL_FILE",
+        str(tmp_path / "shadow-nn-model.json"),
+    )
+    monkeypatch.setattr(bot, "load_shadow_ml_model_file", lambda path: nn_artifact)
+    monkeypatch.setattr(bot, "_shadow_nn_artifact_is_safe", lambda value: True)
+    nn_result = bot._train_shadow_ml_once_isolated(
+        force=True,
+        trigger="test-nn",
+        variant="nn",
+    )
+    assert nn_result["status"] == "trained"
+    _nn_command, nn_kwargs = process_calls[0]
+    assert nn_kwargs["env"]["GOALBOT_SHADOW_ML_WORKER_MEMORY_LIMIT_MB"] == str(
+        bot.SHADOW_ML_NN_WORKER_MEMORY_LIMIT_MB
+    )
+
 
 def test_worker_memory_guard_sets_hard_address_space_limit(monkeypatch) -> None:
     import resource

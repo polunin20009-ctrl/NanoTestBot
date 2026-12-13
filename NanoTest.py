@@ -1630,6 +1630,12 @@ SHADOW_ML_ROLLING_WORKER_MEMORY_LIMIT_MB = max(
     int(SHADOW_ML_WORKER_MEMORY_LIMIT_MB),
     int(os.environ.get("SHADOW_ML_ROLLING_WORKER_MEMORY_LIMIT_MB", "6400")),
 )
+# Keep the NN worker below ~half of this 8 GiB host so Telegram and the live
+# bot stay resident while the isolated trainer runs.
+SHADOW_ML_NN_WORKER_MEMORY_LIMIT_MB = max(
+    512,
+    int(os.environ.get("SHADOW_ML_NN_WORKER_MEMORY_LIMIT_MB", "2560")),
+)
 SHADOW_ML_CANDIDATE_MIN_FIXTURES = max(
     20, int(os.environ.get("SHADOW_ML_CANDIDATE_MIN_FIXTURES", "150"))
 )
@@ -2236,12 +2242,13 @@ def log_feature_flags() -> None:
     logger.info(
         "[SHADOW_ML_NN_CONFIG] enabled=%s challenger_shadow_only=true "
         "retrain_on_outcome=%s auto_retrain=%s train_lookback_days=%s "
-        "feature_profile=%s model_file=%s "
+        "worker_memory_limit_mb=%s feature_profile=%s model_file=%s "
         "predictions_file=%s rotate_max_bytes=%s",
         ENABLE_SHADOW_ML_NN_CHALLENGER,
         SHADOW_ML_NN_RETRAIN_ON_OUTCOME,
         SHADOW_ML_NN_AUTO_RETRAIN,
         SHADOW_ML_NN_TRAIN_LOOKBACK_DAYS,
+        SHADOW_ML_NN_WORKER_MEMORY_LIMIT_MB,
         NN_FEATURE_PROFILE,
         SHADOW_ML_NN_MODEL_FILE,
         SHADOW_ML_NN_PREDICTIONS_FILE,
@@ -4704,8 +4711,8 @@ MAINTENANCE_MAX_RUNTIME_SECONDS = 60
 MAINTENANCE_PROGRESS_LOG_SECONDS = 5
 MAINTENANCE_STEP_TIMEOUT_SECONDS = 20
 MAINTENANCE_WATCHDOG_SECONDS = 10 * 60
-TMP_JUNK_CLEANUP_INTERVAL_SECONDS = 30 * 60
-TMP_JUNK_CLEANUP_MIN_AGE_SECONDS = 30 * 60
+TMP_JUNK_CLEANUP_INTERVAL_SECONDS = 15 * 60
+TMP_JUNK_CLEANUP_MIN_AGE_SECONDS = 15 * 60
 LIVE_STATUS_SHORTS = {"1H", "2H", "ET", "LIVE", "HT"}
 
 _maintenance_runtime_lock = threading.RLock()
@@ -19824,6 +19831,14 @@ def _shadow_ml_worker_log_tags(variant: str) -> Tuple[str, str]:
     return "SHADOW_ML_WORKER", "SHADOW_ML_WORKER_ERROR"
 
 
+def _shadow_ml_worker_memory_limit_mb(variant: str) -> int:
+    if str(variant) == "rolling":
+        return int(SHADOW_ML_ROLLING_WORKER_MEMORY_LIMIT_MB)
+    if str(variant) == "nn":
+        return int(SHADOW_ML_NN_WORKER_MEMORY_LIMIT_MB)
+    return int(SHADOW_ML_WORKER_MEMORY_LIMIT_MB)
+
+
 def _set_shadow_ml_variant_cache(
     artifact: Mapping[str, Any],
     variant: str,
@@ -21125,11 +21140,7 @@ def _train_shadow_ml_once_isolated(
                 worker_environment["GOALBOT_LIBRARY_MODE"] = "1"
                 worker_environment[
                     "GOALBOT_SHADOW_ML_WORKER_MEMORY_LIMIT_MB"
-                ] = str(
-                    SHADOW_ML_ROLLING_WORKER_MEMORY_LIMIT_MB
-                    if is_rolling
-                    else SHADOW_ML_WORKER_MEMORY_LIMIT_MB
-                )
+                ] = str(_shadow_ml_worker_memory_limit_mb(variant))
                 with _shadow_ml_active_process_lock:
                     if _shadow_ml_stop.is_set():
                         result.update(
