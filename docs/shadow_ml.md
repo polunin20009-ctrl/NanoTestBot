@@ -92,11 +92,13 @@ Outputs:
 `ENABLE_SHADOW_ML_NN_CHALLENGER=true` and `SHADOW_ML_NN_AUTO_RETRAIN=true` by
 default: the same shadow-ML daemon trains and refreshes the NN artifact on the
 usual schedule (startup plus periodic scans; not after every outcome unless
-`SHADOW_ML_NN_RETRAIN_ON_OUTCOME=true`). Manual override:
-`scripts/train_shadow_nn.py` or `scripts/train_shadow_ml.py --variant nn`.
-Predictions never change Telegram or publication (`production_applied=false`).
+`SHADOW_ML_NN_RETRAIN_ON_OUTCOME=true`). Training uses a 60-day lookback so the
+worker does not join the full observation archive. Corrupt JSON lines in that
+archive are skipped. Manual override: `scripts/train_shadow_nn.py` or
+`scripts/train_shadow_ml.py --variant nn`. Predictions never change Telegram or
+publication (`production_applied=false`).
 
-It requires a previously frozen rolling block with the supported schema and
+The rolling challenger requires a previously frozen rolling block with the supported schema and
 `production_applied=false`. A row is not accepted when that whole block is
 missing or incompatible. A missing individual 5- or 10-minute window remains
 eligible and is represented with explicit availability and missing flags; it

@@ -117,6 +117,30 @@ def test_observation_reader_ignores_generated_dot_export(
     assert [record["fixture_id"] for record in records] == [101]
 
 
+def test_observation_reader_skips_corrupt_and_oversized_lines(
+    monkeypatch, tmp_path: Path
+) -> None:
+    path = _configure(monkeypatch, tmp_path)
+    monkeypatch.setattr(bot, "OBSERVATION_HISTORY_MAX_LINE_BYTES", 2000)
+    good = json.dumps(_observation(101, 46))
+    path.write_text(
+        "\n".join(
+            [
+                '{"not": "json"',
+                good,
+                "x" * 2500,
+                json.dumps(_observation(202, 47)),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    records = list(bot.iter_observation_history_records(str(path)))
+
+    assert [record["fixture_id"] for record in records] == [101, 202]
+
+
 def test_reconcile_signature_ignores_hardlink_metadata_churn(
     monkeypatch, tmp_path: Path
 ) -> None:

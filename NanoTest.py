@@ -721,6 +721,20 @@ SHADOW_ML_NN_AUTO_RETRAIN = _parse_env_bool("SHADOW_ML_NN_AUTO_RETRAIN", True)
 SHADOW_ML_NN_RETRAIN_ON_OUTCOME = _parse_env_bool(
     "SHADOW_ML_NN_RETRAIN_ON_OUTCOME", False
 )
+# Same 60-day bound as rolling: a full-journal NN join OOMs the worker.
+SHADOW_ML_NN_TRAIN_LOOKBACK_DAYS = max(
+    0.0,
+    float(
+        os.environ.get(
+            "SHADOW_ML_NN_TRAIN_LOOKBACK_DAYS",
+            str(DEFAULT_ROLLING_TRAIN_LOOKBACK_DAYS),
+        )
+    ),
+)
+OBSERVATION_HISTORY_MAX_LINE_BYTES = max(
+    0,
+    int(os.environ.get("OBSERVATION_HISTORY_MAX_LINE_BYTES", str(2 * 1024 * 1024))),
+)
 ENABLE_ROLLING_ML_PRIMARY_PROBABILITY = _parse_env_bool(
     "ENABLE_ROLLING_ML_PRIMARY_PROBABILITY", False
 )
@@ -2221,11 +2235,13 @@ def log_feature_flags() -> None:
     )
     logger.info(
         "[SHADOW_ML_NN_CONFIG] enabled=%s challenger_shadow_only=true "
-        "retrain_on_outcome=%s auto_retrain=%s feature_profile=%s model_file=%s "
+        "retrain_on_outcome=%s auto_retrain=%s train_lookback_days=%s "
+        "feature_profile=%s model_file=%s "
         "predictions_file=%s rotate_max_bytes=%s",
         ENABLE_SHADOW_ML_NN_CHALLENGER,
         SHADOW_ML_NN_RETRAIN_ON_OUTCOME,
         SHADOW_ML_NN_AUTO_RETRAIN,
+        SHADOW_ML_NN_TRAIN_LOOKBACK_DAYS,
         NN_FEATURE_PROFILE,
         SHADOW_ML_NN_MODEL_FILE,
         SHADOW_ML_NN_PREDICTIONS_FILE,
@@ -17669,14 +17685,25 @@ def _observation_history_paths(path: Optional[str] = None) -> List[str]:
 
 
 def iter_observation_history_records(path: Optional[str] = None):
+    max_line_bytes = int(OBSERVATION_HISTORY_MAX_LINE_BYTES)
     for source_path in _observation_history_paths(path):
         opener = gzip.open if source_path.endswith(".gz") else open
         try:
             with opener(source_path, "rt", encoding="utf-8") as handle:
                 for line_number, line in enumerate(handle, 1):
+                    if max_line_bytes > 0 and len(line) > max_line_bytes:
+                        logger.warning(
+                            "[OBSERVATION_INVALID_LINE] file=%s line=%s "
+                            "reason=oversized_line bytes=%s max_bytes=%s",
+                            source_path,
+                            line_number,
+                            len(line),
+                            max_line_bytes,
+                        )
+                        continue
                     try:
                         record = json.loads(line)
-                    except (ValueError, TypeError):
+                    except (ValueError, TypeError, MemoryError, RecursionError):
                         logger.warning(
                             "[OBSERVATION_INVALID_LINE] file=%s line=%s",
                             source_path, line_number,
@@ -20781,9 +20808,12 @@ def _train_shadow_ml_once_local(
     try:
         history_spool_stats: Optional[Dict[str, int]] = None
         train_now = datetime.now(timezone.utc)
-        rolling_lookback_days = (
-            float(SHADOW_ML_ROLLING_TRAIN_LOOKBACK_DAYS) if is_rolling else None
-        )
+        if variant == "rolling":
+            rolling_lookback_days = float(SHADOW_ML_ROLLING_TRAIN_LOOKBACK_DAYS)
+        elif variant == "nn":
+            rolling_lookback_days = float(SHADOW_ML_NN_TRAIN_LOOKBACK_DAYS)
+        else:
+            rolling_lookback_days = None
         if history_path is not None:
             records, history_spool_stats = load_shadow_ml_training_history(
                 history_path,
@@ -25910,32 +25940,43 @@ def shadow_ml_daemon() -> None:
         SHADOW_ML_ROLLING_AUTO_RETRAIN,
         SHADOW_ML_NN_AUTO_RETRAIN,
     )
-    if ENABLE_SHADOW_ML:
-        current_model = load_shadow_ml_model_cached(force=True)
-        if SHADOW_ML_AUTO_RETRAIN:
-            startup_result = train_shadow_ml_once(
-                force=not bool(current_model),
-                trigger="startup",
-            )
-            _update_shadow_ml_schedule_after_scan(startup_result)
-    if ENABLE_SHADOW_ML_ROLLING_CHALLENGER:
-        rolling_model = load_shadow_rolling_model_cached(force=True)
-        if SHADOW_ML_ROLLING_AUTO_RETRAIN:
-            rolling_startup_result = train_shadow_rolling_ml_once(
-                force=not bool(rolling_model),
-                trigger="startup",
-            )
-            _update_shadow_rolling_schedule_after_scan(
-                rolling_startup_result
-            )
+    # Train missing artifacts first. A full-journal static scan can OOM the
+    # worker; an existing model must not block the NN/rolling first fit.
     if ENABLE_SHADOW_ML_NN_CHALLENGER:
         nn_model = load_shadow_nn_model_cached(force=True)
         if SHADOW_ML_NN_AUTO_RETRAIN:
-            nn_startup_result = train_shadow_nn_ml_once(
-                force=not bool(nn_model),
-                trigger="startup",
-            )
-            _update_shadow_nn_schedule_after_scan(nn_startup_result)
+            if nn_model:
+                process_shadow_nn_retrain_wakeup(trigger="startup")
+            else:
+                nn_startup_result = train_shadow_nn_ml_once(
+                    force=True,
+                    trigger="startup",
+                )
+                _update_shadow_nn_schedule_after_scan(nn_startup_result)
+    if ENABLE_SHADOW_ML_ROLLING_CHALLENGER:
+        rolling_model = load_shadow_rolling_model_cached(force=True)
+        if SHADOW_ML_ROLLING_AUTO_RETRAIN:
+            if rolling_model:
+                process_shadow_rolling_retrain_wakeup(trigger="startup")
+            else:
+                rolling_startup_result = train_shadow_rolling_ml_once(
+                    force=True,
+                    trigger="startup",
+                )
+                _update_shadow_rolling_schedule_after_scan(
+                    rolling_startup_result
+                )
+    if ENABLE_SHADOW_ML:
+        current_model = load_shadow_ml_model_cached(force=True)
+        if SHADOW_ML_AUTO_RETRAIN:
+            if current_model:
+                process_shadow_ml_retrain_wakeup(trigger="startup")
+            else:
+                startup_result = train_shadow_ml_once(
+                    force=True,
+                    trigger="startup",
+                )
+                _update_shadow_ml_schedule_after_scan(startup_result)
     while not _shadow_ml_stop.is_set():
         signalled = _shadow_ml_retrain_event.wait(
             _shadow_ml_daemon_wait_seconds()

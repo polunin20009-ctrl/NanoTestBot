@@ -174,11 +174,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     train_now = datetime.now(timezone.utc)
-    rolling_lookback = (
-        float(bot.SHADOW_ML_ROLLING_TRAIN_LOOKBACK_DAYS)
-        if args.variant == "rolling"
-        else None
-    )
+    rolling_lookback = None
+    if args.variant == "rolling":
+        rolling_lookback = float(bot.SHADOW_ML_ROLLING_TRAIN_LOOKBACK_DAYS)
+    elif args.variant == "nn":
+        rolling_lookback = float(bot.SHADOW_ML_NN_TRAIN_LOOKBACK_DAYS)
     records, history_spool = bot.load_shadow_ml_training_history(
         args.input,
         lookback_days=rolling_lookback,

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sqlite3
 import tempfile
 from datetime import datetime, timezone
@@ -192,13 +193,10 @@ def materialize_training_history(
         ),
     }
     parent = os.fspath(spool_parent) if spool_parent is not None else None
-    with tempfile.TemporaryDirectory(
-        prefix="goalbot-shadow-ml-spool-",
-        dir=parent,
-    ) as temporary:
-        database_path = os.path.join(temporary, "history.sqlite3")
-        connection = sqlite3.connect(database_path)
-        try:
+    temporary = tempfile.mkdtemp(prefix="goalbot-shadow-ml-spool-", dir=parent)
+    database_path = os.path.join(temporary, "history.sqlite3")
+    connection = sqlite3.connect(database_path)
+    try:
             _configure_spool(connection)
             pending_writes = 0
             for raw in records:
@@ -283,14 +281,14 @@ def materialize_training_history(
             ) in cursor:
                 try:
                     item = json.loads(observation_json)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, MemoryError, RecursionError):
                     continue
                 if not isinstance(item, dict):
                     continue
                 if outcome_json is not None:
                     try:
                         outcome = json.loads(outcome_json)
-                    except (TypeError, ValueError):
+                    except (TypeError, ValueError, MemoryError, RecursionError):
                         outcome = {}
                     item["outcome"] = outcome if isinstance(outcome, dict) else {}
                     item["outcome_schema_version"] = _safe_int(outcome_schema, 1)
@@ -307,5 +305,9 @@ def materialize_training_history(
                     joined.append(item)
             stats["joined_training_rows"] = len(joined)
             return joined, stats
-        finally:
+    finally:
+        try:
             connection.close()
+        except Exception:
+            pass
+        shutil.rmtree(temporary, ignore_errors=True)
