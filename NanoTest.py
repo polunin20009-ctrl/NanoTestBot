@@ -717,6 +717,10 @@ ENABLE_SHADOW_ML_ROLLING_CHALLENGER = _parse_env_bool(
 ENABLE_SHADOW_ML_NN_CHALLENGER = _parse_env_bool(
     "ENABLE_SHADOW_ML_NN_CHALLENGER", True
 )
+SHADOW_ML_NN_AUTO_RETRAIN = _parse_env_bool("SHADOW_ML_NN_AUTO_RETRAIN", True)
+SHADOW_ML_NN_RETRAIN_ON_OUTCOME = _parse_env_bool(
+    "SHADOW_ML_NN_RETRAIN_ON_OUTCOME", False
+)
 ENABLE_ROLLING_ML_PRIMARY_PROBABILITY = _parse_env_bool(
     "ENABLE_ROLLING_ML_PRIMARY_PROBABILITY", False
 )
@@ -2217,9 +2221,11 @@ def log_feature_flags() -> None:
     )
     logger.info(
         "[SHADOW_ML_NN_CONFIG] enabled=%s challenger_shadow_only=true "
-        "auto_retrain=false feature_profile=%s model_file=%s "
+        "retrain_on_outcome=%s auto_retrain=%s feature_profile=%s model_file=%s "
         "predictions_file=%s rotate_max_bytes=%s",
         ENABLE_SHADOW_ML_NN_CHALLENGER,
+        SHADOW_ML_NN_RETRAIN_ON_OUTCOME,
+        SHADOW_ML_NN_AUTO_RETRAIN,
         NN_FEATURE_PROFILE,
         SHADOW_ML_NN_MODEL_FILE,
         SHADOW_ML_NN_PREDICTIONS_FILE,
@@ -19768,6 +19774,41 @@ _shadow_rolling_known_new_fixtures = 0
 _shadow_rolling_data_revision_pending = False
 _shadow_rolling_contract_mismatch_pending = False
 _shadow_rolling_noop_scan_not_before_monotonic = 0.0
+_shadow_nn_pending_fixture_ids: Set[int] = set()
+_shadow_nn_known_new_fixtures = 0
+_shadow_nn_data_revision_pending = False
+_shadow_nn_contract_mismatch_pending = False
+_shadow_nn_noop_scan_not_before_monotonic = 0.0
+
+
+def _shadow_ml_train_log_tags(variant: str) -> Tuple[str, str]:
+    if str(variant) == "rolling":
+        return "SHADOW_ML_ROLLING_TRAIN", "SHADOW_ML_ROLLING_TRAIN_ERROR"
+    if str(variant) == "nn":
+        return "SHADOW_ML_NN_TRAIN", "SHADOW_ML_NN_TRAIN_ERROR"
+    return "SHADOW_ML_TRAIN", "SHADOW_ML_TRAIN_ERROR"
+
+
+def _shadow_ml_worker_log_tags(variant: str) -> Tuple[str, str]:
+    if str(variant) == "rolling":
+        return "SHADOW_ML_ROLLING_WORKER", "SHADOW_ML_ROLLING_WORKER_ERROR"
+    if str(variant) == "nn":
+        return "SHADOW_ML_NN_WORKER", "SHADOW_ML_NN_WORKER_ERROR"
+    return "SHADOW_ML_WORKER", "SHADOW_ML_WORKER_ERROR"
+
+
+def _set_shadow_ml_variant_cache(
+    artifact: Mapping[str, Any],
+    variant: str,
+    *,
+    path: Optional[str] = None,
+) -> None:
+    if str(variant) == "rolling":
+        _set_shadow_rolling_model_cache(artifact, path=path)
+    elif str(variant) == "nn":
+        _set_shadow_nn_model_cache(artifact, path=path)
+    else:
+        _set_shadow_ml_model_cache(artifact, path=path)
 
 
 def _schedule_shadow_ml_retry(delay_seconds: float = 30.0) -> None:
@@ -19863,13 +19904,18 @@ def note_shadow_ml_outcome(
     data_revision: bool = False,
     static_eligible: bool = True,
     rolling_eligible: bool = True,
+    nn_eligible: Optional[bool] = None,
 ) -> None:
     """Record a cheap retrain hint without reading the history journal."""
     global _shadow_ml_data_revision_pending
     global _shadow_rolling_data_revision_pending
+    global _shadow_nn_data_revision_pending
     fixture_value = _safe_int(fixture_id, 0)
     if fixture_value <= 0:
         return
+    nn_eligible_effective = (
+        bool(static_eligible) if nn_eligible is None else bool(nn_eligible)
+    )
     noted = False
     with _shadow_ml_schedule_lock:
         if ENABLE_SHADOW_ML and static_eligible:
@@ -19882,6 +19928,15 @@ def note_shadow_ml_outcome(
             noted = True
             if data_revision:
                 _shadow_rolling_data_revision_pending = True
+        if (
+            ENABLE_SHADOW_ML_NN_CHALLENGER
+            and SHADOW_ML_NN_AUTO_RETRAIN
+            and nn_eligible_effective
+        ):
+            _shadow_nn_pending_fixture_ids.add(fixture_value)
+            noted = True
+            if data_revision:
+                _shadow_nn_data_revision_pending = True
     if noted:
         _shadow_ml_retrain_event.set()
 
@@ -19889,9 +19944,12 @@ def note_shadow_ml_outcome(
 def note_shadow_ml_contract_mismatch() -> None:
     """Remember that the live feature contract differs from the artifact."""
     global _shadow_ml_contract_mismatch_pending
+    global _shadow_nn_contract_mismatch_pending
     with _shadow_ml_schedule_lock:
         first_notice = not _shadow_ml_contract_mismatch_pending
         _shadow_ml_contract_mismatch_pending = True
+        if ENABLE_SHADOW_ML_NN_CHALLENGER and SHADOW_ML_NN_AUTO_RETRAIN:
+            _shadow_nn_contract_mismatch_pending = True
     if first_notice:
         logger.warning(
             "[SHADOW_ML_CONTRACT_MISMATCH] action=wait_for_resolved_fixture "
@@ -20205,6 +20263,138 @@ def process_shadow_rolling_retrain_wakeup(
     ):
         _schedule_shadow_ml_retry()
     _update_shadow_rolling_schedule_after_scan(
+        result,
+        consumed_fixture_ids=consumed_fixture_ids,
+        consumed_data_revision=consumed_data_revision,
+        consumed_contract_mismatch=consumed_contract_mismatch,
+    )
+    return result
+
+
+def _update_shadow_nn_schedule_after_scan(
+    result: Mapping[str, Any],
+    *,
+    consumed_fixture_ids: Optional[Set[int]] = None,
+    consumed_data_revision: bool = False,
+    consumed_contract_mismatch: bool = False,
+) -> None:
+    global _shadow_nn_known_new_fixtures
+    global _shadow_nn_data_revision_pending
+    global _shadow_nn_contract_mismatch_pending
+    global _shadow_nn_noop_scan_not_before_monotonic
+    consumed = set(consumed_fixture_ids or set())
+    status = str(result.get("status") or "")
+    reason = str(result.get("reason") or "")
+    with _shadow_ml_schedule_lock:
+        completed_noop_scan = (
+            status == "skipped" and reason == "no_retrain_threshold"
+        )
+        if status != "trained" and not completed_noop_scan:
+            _shadow_nn_pending_fixture_ids.update(consumed)
+            _shadow_nn_data_revision_pending = (
+                _shadow_nn_data_revision_pending
+                or consumed_data_revision
+            )
+            _shadow_nn_contract_mismatch_pending = (
+                _shadow_nn_contract_mismatch_pending
+                or consumed_contract_mismatch
+            )
+            return
+        if status == "trained":
+            _shadow_nn_known_new_fixtures = 0
+            _shadow_nn_noop_scan_not_before_monotonic = 0.0
+        else:
+            _shadow_nn_known_new_fixtures = max(
+                0, _safe_int(result.get("new_fixtures"), 0)
+            )
+            _shadow_nn_noop_scan_not_before_monotonic = max(
+                _shadow_nn_noop_scan_not_before_monotonic,
+                time.monotonic()
+                + float(SHADOW_ML_NOOP_SCAN_COOLDOWN_SECONDS),
+            )
+            logger.info(
+                "[SHADOW_ML_SCAN_COOLDOWN] variant=nn "
+                "reason=no_retrain_threshold new_fixtures=%s seconds=%s",
+                _shadow_nn_known_new_fixtures,
+                SHADOW_ML_NOOP_SCAN_COOLDOWN_SECONDS,
+            )
+
+
+def process_shadow_nn_retrain_wakeup(
+    *,
+    trigger: str,
+) -> Dict[str, Any]:
+    """Debounce and train the NN challenger from its own pending state."""
+    global _shadow_nn_data_revision_pending
+    global _shadow_nn_contract_mismatch_pending
+    global _shadow_nn_noop_scan_not_before_monotonic
+    if not (ENABLE_SHADOW_ML_NN_CHALLENGER and SHADOW_ML_NN_AUTO_RETRAIN):
+        return {
+            "status": "skipped",
+            "trigger": str(trigger),
+            "reason": "disabled",
+        }
+    if (
+        str(trigger or "").strip().lower() == "outcome_event"
+        and not SHADOW_ML_NN_RETRAIN_ON_OUTCOME
+    ):
+        return {
+            "status": "skipped",
+            "trigger": str(trigger),
+            "reason": "outcome_retrain_disabled",
+        }
+    with _shadow_ml_schedule_lock:
+        pending_count = (
+            int(_shadow_nn_known_new_fixtures)
+            + len(_shadow_nn_pending_fixture_ids)
+        )
+        data_revision = bool(_shadow_nn_data_revision_pending)
+        contract_mismatch = bool(_shadow_nn_contract_mismatch_pending)
+        scan_not_before = float(_shadow_nn_noop_scan_not_before_monotonic)
+    artifact = load_shadow_nn_model_cached()
+    if not _shadow_ml_scan_due(
+        artifact,
+        pending_fixtures=pending_count,
+        data_revision=data_revision,
+        contract_mismatch=contract_mismatch,
+        scan_not_before_monotonic=scan_not_before,
+    ):
+        now_monotonic = time.monotonic()
+        cooldown_remaining = max(0.0, scan_not_before - now_monotonic)
+        if scan_not_before > 0.0 and cooldown_remaining == 0.0:
+            with _shadow_ml_schedule_lock:
+                if _shadow_nn_noop_scan_not_before_monotonic == scan_not_before:
+                    _shadow_nn_noop_scan_not_before_monotonic = 0.0
+        return {
+            "status": "skipped",
+            "trigger": str(trigger),
+            "reason": (
+                "noop_scan_cooldown"
+                if cooldown_remaining > 0.0
+                else "debounced_before_history_scan"
+            ),
+            "pending_fixtures": pending_count,
+            "cooldown_remaining_seconds": round(cooldown_remaining, 3),
+        }
+
+    with _shadow_ml_schedule_lock:
+        consumed_fixture_ids = set(_shadow_nn_pending_fixture_ids)
+        _shadow_nn_pending_fixture_ids.clear()
+        consumed_data_revision = bool(_shadow_nn_data_revision_pending)
+        consumed_contract_mismatch = bool(_shadow_nn_contract_mismatch_pending)
+        _shadow_nn_data_revision_pending = False
+        _shadow_nn_contract_mismatch_pending = False
+    result = train_shadow_nn_ml_once(
+        force=False,
+        trigger=trigger,
+        data_revision_hint=consumed_data_revision,
+    )
+    if (
+        str(result.get("status") or "") == "skipped"
+        and str(result.get("reason") or "") == "training_already_running"
+    ):
+        _schedule_shadow_ml_retry()
+    _update_shadow_nn_schedule_after_scan(
         result,
         consumed_fixture_ids=consumed_fixture_ids,
         consumed_data_revision=consumed_data_revision,
@@ -20548,31 +20738,32 @@ def _train_shadow_ml_once_local(
     variant: str = "static",
 ) -> Dict[str, Any]:
     """In-process trainer used by the isolated worker and focused tests."""
-    is_rolling = str(variant) == "rolling"
-    if str(variant) not in {"static", "rolling"}:
+    variant = str(variant)
+    if variant not in {"static", "rolling", "nn"}:
         raise ValueError("unknown shadow ML variant")
-    enabled = (
-        ENABLE_SHADOW_ML_ROLLING_CHALLENGER if is_rolling else ENABLE_SHADOW_ML
-    )
-    summarize_training = (
-        summarize_shadow_rolling_training_data
-        if is_rolling
-        else summarize_shadow_ml_training_data
-    )
-    load_current_model = (
-        load_shadow_rolling_model_cached
-        if is_rolling
-        else load_shadow_ml_model_cached
-    )
-    train_model = train_shadow_rolling_model if is_rolling else train_shadow_model
-    validate_artifact = (
-        _shadow_rolling_artifact_is_safe
-        if is_rolling
-        else _shadow_ml_artifact_is_safe
-    )
-    canonical_model_file = (
-        SHADOW_ML_ROLLING_MODEL_FILE if is_rolling else SHADOW_ML_MODEL_FILE
-    )
+    is_rolling = variant == "rolling"
+    train_tag, train_error_tag = _shadow_ml_train_log_tags(variant)
+    if variant == "rolling":
+        enabled = ENABLE_SHADOW_ML_ROLLING_CHALLENGER
+        summarize_training = summarize_shadow_rolling_training_data
+        load_current_model = load_shadow_rolling_model_cached
+        train_model = train_shadow_rolling_model
+        validate_artifact = _shadow_rolling_artifact_is_safe
+        canonical_model_file = SHADOW_ML_ROLLING_MODEL_FILE
+    elif variant == "nn":
+        enabled = ENABLE_SHADOW_ML_NN_CHALLENGER
+        summarize_training = summarize_shadow_ml_training_data
+        load_current_model = load_shadow_nn_model_cached
+        train_model = train_shadow_nn_model
+        validate_artifact = _shadow_nn_artifact_is_safe
+        canonical_model_file = SHADOW_ML_NN_MODEL_FILE
+    else:
+        enabled = ENABLE_SHADOW_ML
+        summarize_training = summarize_shadow_ml_training_data
+        load_current_model = load_shadow_ml_model_cached
+        train_model = train_shadow_model
+        validate_artifact = _shadow_ml_artifact_is_safe
+        canonical_model_file = SHADOW_ML_MODEL_FILE
     result = {
         "status": "skipped",
         "trigger": str(trigger),
@@ -20726,15 +20917,9 @@ def _train_shadow_ml_once_local(
         destination = output_path or canonical_model_file
         save_shadow_ml_model_file(destination, artifact)
         if output_path is None:
-            if is_rolling:
-                _set_shadow_rolling_model_cache(artifact)
-            else:
-                _set_shadow_ml_model_cache(artifact)
+            _set_shadow_ml_variant_cache(artifact, variant)
         else:
-            if is_rolling:
-                _set_shadow_rolling_model_cache(artifact, path=destination)
-            else:
-                _set_shadow_ml_model_cache(artifact, path=destination)
+            _set_shadow_ml_variant_cache(artifact, variant, path=destination)
         result.update(
             {
                 "status": "trained",
@@ -20745,7 +20930,7 @@ def _train_shadow_ml_once_local(
         )
         logger.info(
             "[%s] trigger=%s model_id=%s status=%s records=%s fixtures=%s new_fixtures=%s feature_contract_changed=%s data_revision_changed=%s span_days=%s lookback_days=%s production_apply=false",
-            "SHADOW_ML_ROLLING_TRAIN" if is_rolling else "SHADOW_ML_TRAIN",
+            train_tag,
             trigger,
             artifact.get("model_id"),
             artifact.get("status"),
@@ -20764,11 +20949,7 @@ def _train_shadow_ml_once_local(
         logger.error(
             "[%s] trigger=%s reason=memory_limit_exceeded "
             "production_unchanged=true",
-            (
-                "SHADOW_ML_ROLLING_TRAIN_ERROR"
-                if is_rolling
-                else "SHADOW_ML_TRAIN_ERROR"
-            ),
+            train_error_tag,
             trigger,
         )
         return result
@@ -20777,11 +20958,7 @@ def _train_shadow_ml_once_local(
         result["reason"] = "exception"
         logger.exception(
             "[%s] trigger=%s production_unchanged=true",
-            (
-                "SHADOW_ML_ROLLING_TRAIN_ERROR"
-                if is_rolling
-                else "SHADOW_ML_TRAIN_ERROR"
-            ),
+            train_error_tag,
             trigger,
         )
         return result
@@ -20834,8 +21011,8 @@ def _shadow_ml_worker_command(
         command.append("--force")
     if data_revision_hint:
         command.append("--data-revision-hint")
-    if str(variant) == "rolling":
-        command.extend(("--variant", "rolling"))
+    if str(variant) in {"rolling", "nn"}:
+        command.extend(("--variant", str(variant)))
     return command
 
 
@@ -20848,25 +21025,26 @@ def _train_shadow_ml_once_isolated(
 ) -> Dict[str, Any]:
     """Run history materialization and model fitting outside the bot process."""
     global _shadow_ml_active_process
-    is_rolling = str(variant) == "rolling"
-    if str(variant) not in {"static", "rolling"}:
+    variant = str(variant)
+    if variant not in {"static", "rolling", "nn"}:
         raise ValueError("unknown shadow ML variant")
-    enabled = (
-        ENABLE_SHADOW_ML_ROLLING_CHALLENGER if is_rolling else ENABLE_SHADOW_ML
-    )
-    canonical_model_file = (
-        SHADOW_ML_ROLLING_MODEL_FILE if is_rolling else SHADOW_ML_MODEL_FILE
-    )
-    candidate_prefix = (
-        ".shadow-ml-rolling-candidate-"
-        if is_rolling
-        else ".shadow-ml-candidate-"
-    )
-    validate_artifact = (
-        _shadow_rolling_artifact_is_safe
-        if is_rolling
-        else _shadow_ml_artifact_is_safe
-    )
+    is_rolling = variant == "rolling"
+    worker_tag, worker_error_tag = _shadow_ml_worker_log_tags(variant)
+    if variant == "rolling":
+        enabled = ENABLE_SHADOW_ML_ROLLING_CHALLENGER
+        canonical_model_file = SHADOW_ML_ROLLING_MODEL_FILE
+        candidate_prefix = ".shadow-ml-rolling-candidate-"
+        validate_artifact = _shadow_rolling_artifact_is_safe
+    elif variant == "nn":
+        enabled = ENABLE_SHADOW_ML_NN_CHALLENGER
+        canonical_model_file = SHADOW_ML_NN_MODEL_FILE
+        candidate_prefix = ".shadow-ml-nn-candidate-"
+        validate_artifact = _shadow_nn_artifact_is_safe
+    else:
+        enabled = ENABLE_SHADOW_ML
+        canonical_model_file = SHADOW_ML_MODEL_FILE
+        candidate_prefix = ".shadow-ml-candidate-"
+        validate_artifact = _shadow_ml_artifact_is_safe
     result: Dict[str, Any] = {
         "status": "skipped",
         "trigger": str(trigger),
@@ -20955,11 +21133,7 @@ def _train_shadow_ml_once_isolated(
                     result.update({"status": "error", "reason": "worker_timeout"})
                     logger.error(
                         "[%s] trigger=%s reason=timeout timeout_seconds=%s production_unchanged=true",
-                        (
-                            "SHADOW_ML_ROLLING_WORKER_ERROR"
-                            if is_rolling
-                            else "SHADOW_ML_WORKER_ERROR"
-                        ),
+                        worker_error_tag,
                         trigger,
                         SHADOW_ML_TRAIN_SUBPROCESS_TIMEOUT_SECONDS,
                     )
@@ -20974,11 +21148,7 @@ def _train_shadow_ml_once_isolated(
                 )
                 logger.error(
                     "[%s] trigger=%s reason=exit returncode=%s stderr=%s production_unchanged=true",
-                    (
-                        "SHADOW_ML_ROLLING_WORKER_ERROR"
-                        if is_rolling
-                        else "SHADOW_ML_WORKER_ERROR"
-                    ),
+                    worker_error_tag,
                     trigger,
                     process.returncode,
                     (stderr or "")[-2000:],
@@ -20990,11 +21160,7 @@ def _train_shadow_ml_once_isolated(
                 result.update({"status": "error", "reason": "worker_invalid_json"})
                 logger.error(
                     "[%s] trigger=%s reason=invalid_json stdout_tail=%s production_unchanged=true",
-                    (
-                        "SHADOW_ML_ROLLING_WORKER_ERROR"
-                        if is_rolling
-                        else "SHADOW_ML_WORKER_ERROR"
-                    ),
+                    worker_error_tag,
                     trigger,
                     (stdout or "")[-2000:],
                 )
@@ -21008,11 +21174,7 @@ def _train_shadow_ml_once_isolated(
                 logger.error(
                     "[%s] trigger=%s reason=%s stderr=%s "
                     "production_unchanged=true",
-                    (
-                        "SHADOW_ML_ROLLING_WORKER_ERROR"
-                        if is_rolling
-                        else "SHADOW_ML_WORKER_ERROR"
-                    ),
+                    worker_error_tag,
                     trigger,
                     result.get("reason") or "worker_reported_error",
                     (stderr or "")[-2000:],
@@ -21028,11 +21190,7 @@ def _train_shadow_ml_once_isolated(
                     result.update({"status": "error", "reason": "worker_artifact_mismatch"})
                     logger.error(
                         "[%s] trigger=%s reason=artifact_mismatch old_model_preserved=true production_unchanged=true",
-                        (
-                            "SHADOW_ML_ROLLING_WORKER_ERROR"
-                            if is_rolling
-                            else "SHADOW_ML_WORKER_ERROR"
-                        ),
+                        worker_error_tag,
                         trigger,
                     )
                     return result
@@ -21042,18 +21200,15 @@ def _train_shadow_ml_once_isolated(
                     )
                     return result
                 os.replace(candidate_model, canonical_model)
-                if is_rolling:
-                    _set_shadow_rolling_model_cache(
-                        artifact, path=canonical_model
-                    )
-                else:
-                    _set_shadow_ml_model_cache(artifact, path=canonical_model)
+                _set_shadow_ml_variant_cache(
+                    artifact, variant, path=canonical_model
+                )
         logger.info(
             "[%s] trigger=%s status=%s records=%s fixtures=%s "
             "new_fixtures=%s feature_contract_changed=%s "
             "training_data_hash_changed=%s data_revision_changed=%s "
             "reason=%s model_id=%s isolated_process=true",
-            "SHADOW_ML_ROLLING_WORKER" if is_rolling else "SHADOW_ML_WORKER",
+            worker_tag,
             trigger,
             result.get("status"),
             result.get("records"),
@@ -21070,11 +21225,7 @@ def _train_shadow_ml_once_isolated(
         result.update({"status": "error", "reason": "worker_exception"})
         logger.exception(
             "[%s] trigger=%s reason=exception production_unchanged=true",
-            (
-                "SHADOW_ML_ROLLING_WORKER_ERROR"
-                if is_rolling
-                else "SHADOW_ML_WORKER_ERROR"
-            ),
+            worker_error_tag,
             trigger,
         )
         return result
@@ -21128,6 +21279,28 @@ def train_shadow_rolling_ml_once(
         trigger=trigger,
         data_revision_hint=data_revision_hint,
         variant="rolling",
+    )
+
+
+def train_shadow_nn_ml_once(
+    *,
+    force: bool = False,
+    trigger: str = "manual",
+    data_revision_hint: bool = False,
+) -> Dict[str, Any]:
+    """Train only the isolated NN challenger artifact."""
+    if SHADOW_ML_ISOLATED_TRAINING_ENABLED:
+        return _train_shadow_ml_once_isolated(
+            force=force,
+            trigger=trigger,
+            data_revision_hint=data_revision_hint,
+            variant="nn",
+        )
+    return _train_shadow_ml_once_local(
+        force=force,
+        trigger=trigger,
+        data_revision_hint=data_revision_hint,
+        variant="nn",
     )
 
 
@@ -25718,6 +25891,8 @@ def _shadow_ml_daemon_wait_seconds(
             deadlines.append(
                 float(_shadow_rolling_noop_scan_not_before_monotonic)
             )
+        if ENABLE_SHADOW_ML_NN_CHALLENGER and SHADOW_ML_NN_AUTO_RETRAIN:
+            deadlines.append(float(_shadow_nn_noop_scan_not_before_monotonic))
     for deadline in deadlines:
         if deadline <= 0.0:
             continue
@@ -25729,9 +25904,11 @@ def _shadow_ml_daemon_wait_seconds(
 
 def shadow_ml_daemon() -> None:
     logger.info(
-        "[SHADOW_ML_DAEMON] started auto_retrain=%s rolling_auto_retrain=%s production_apply=false",
+        "[SHADOW_ML_DAEMON] started auto_retrain=%s rolling_auto_retrain=%s "
+        "nn_auto_retrain=%s production_apply=false",
         SHADOW_ML_AUTO_RETRAIN,
         SHADOW_ML_ROLLING_AUTO_RETRAIN,
+        SHADOW_ML_NN_AUTO_RETRAIN,
     )
     if ENABLE_SHADOW_ML:
         current_model = load_shadow_ml_model_cached(force=True)
@@ -25751,6 +25928,14 @@ def shadow_ml_daemon() -> None:
             _update_shadow_rolling_schedule_after_scan(
                 rolling_startup_result
             )
+    if ENABLE_SHADOW_ML_NN_CHALLENGER:
+        nn_model = load_shadow_nn_model_cached(force=True)
+        if SHADOW_ML_NN_AUTO_RETRAIN:
+            nn_startup_result = train_shadow_nn_ml_once(
+                force=not bool(nn_model),
+                trigger="startup",
+            )
+            _update_shadow_nn_schedule_after_scan(nn_startup_result)
     while not _shadow_ml_stop.is_set():
         signalled = _shadow_ml_retrain_event.wait(
             _shadow_ml_daemon_wait_seconds()
@@ -25766,28 +25951,38 @@ def shadow_ml_daemon() -> None:
             and SHADOW_ML_ROLLING_AUTO_RETRAIN
         ):
             process_shadow_rolling_retrain_wakeup(trigger=trigger)
+        if ENABLE_SHADOW_ML_NN_CHALLENGER and SHADOW_ML_NN_AUTO_RETRAIN:
+            process_shadow_nn_retrain_wakeup(trigger=trigger)
     logger.info("[SHADOW_ML_DAEMON] stopped")
 
 
 def start_shadow_ml_daemon() -> None:
     global _shadow_ml_thread
-    if not (ENABLE_SHADOW_ML or ENABLE_SHADOW_ML_ROLLING_CHALLENGER):
+    if not (
+        ENABLE_SHADOW_ML
+        or ENABLE_SHADOW_ML_ROLLING_CHALLENGER
+        or ENABLE_SHADOW_ML_NN_CHALLENGER
+    ):
         logger.info("[SHADOW_ML_DAEMON] disabled")
         return
     any_auto_retrain = (
-        ENABLE_SHADOW_ML and SHADOW_ML_AUTO_RETRAIN
-    ) or (
-        ENABLE_SHADOW_ML_ROLLING_CHALLENGER
-        and SHADOW_ML_ROLLING_AUTO_RETRAIN
+        (ENABLE_SHADOW_ML and SHADOW_ML_AUTO_RETRAIN)
+        or (
+            ENABLE_SHADOW_ML_ROLLING_CHALLENGER
+            and SHADOW_ML_ROLLING_AUTO_RETRAIN
+        )
+        or (ENABLE_SHADOW_ML_NN_CHALLENGER and SHADOW_ML_NN_AUTO_RETRAIN)
     )
     if not any_auto_retrain:
         if ENABLE_SHADOW_ML:
             load_shadow_ml_model_cached(force=True)
         if ENABLE_SHADOW_ML_ROLLING_CHALLENGER:
             load_shadow_rolling_model_cached(force=True)
+        if ENABLE_SHADOW_ML_NN_CHALLENGER:
+            load_shadow_nn_model_cached(force=True)
         logger.info(
             "[SHADOW_ML_DAEMON] auto_retrain=false "
-            "rolling_auto_retrain=false model_load_only=true"
+            "rolling_auto_retrain=false nn_auto_retrain=false model_load_only=true"
         )
         return
     if _shadow_ml_thread and _shadow_ml_thread.is_alive():

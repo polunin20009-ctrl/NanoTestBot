@@ -89,9 +89,12 @@ Outputs:
 - feature profile `incumbent_features_v1`;
 - artifact role `nn_challenger`.
 
-Enable with `ENABLE_SHADOW_ML_NN_CHALLENGER=true` (default). Training is manual
-via `scripts/train_shadow_nn.py` until auto-retrain is added. Predictions never
-change Telegram or publication (`production_applied=false`).
+`ENABLE_SHADOW_ML_NN_CHALLENGER=true` and `SHADOW_ML_NN_AUTO_RETRAIN=true` by
+default: the same shadow-ML daemon trains and refreshes the NN artifact on the
+usual schedule (startup plus periodic scans; not after every outcome unless
+`SHADOW_ML_NN_RETRAIN_ON_OUTCOME=true`). Manual override:
+`scripts/train_shadow_nn.py` or `scripts/train_shadow_ml.py --variant nn`.
+Predictions never change Telegram or publication (`production_applied=false`).
 
 It requires a previously frozen rolling block with the supported schema and
 `production_applied=false`. A row is not accepted when that whole block is

@@ -21,7 +21,7 @@ from shadow_ml.worker_runtime import apply_worker_memory_limit
 _WORKER_MEMORY_LIMIT_MB = apply_worker_memory_limit()
 
 import NanoTest as bot
-from shadow_ml import save_model, train_shadow_model
+from shadow_ml import save_model, train_shadow_model, train_shadow_nn_model
 
 
 def _normalized_path(path: os.PathLike[str] | str) -> str:
@@ -43,14 +43,11 @@ def _assert_safe_output(
         {
             _normalized_path(bot.SHADOW_ML_PREDICTIONS_FILE),
             _normalized_path(bot.SHADOW_ML_ROLLING_PREDICTIONS_FILE),
+            _normalized_path(bot.SHADOW_ML_NN_PREDICTIONS_FILE),
+            _normalized_path(bot.SHADOW_ML_MODEL_FILE),
+            _normalized_path(bot.SHADOW_ML_ROLLING_MODEL_FILE),
+            _normalized_path(bot.SHADOW_ML_NN_MODEL_FILE),
         }
-    )
-    protected.add(
-        _normalized_path(
-            bot.SHADOW_ML_MODEL_FILE
-            if variant == "rolling"
-            else bot.SHADOW_ML_ROLLING_MODEL_FILE
-        )
     )
     if _normalized_path(output) in protected:
         raise ValueError(
@@ -103,9 +100,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument(
         "--variant",
-        choices=("static", "rolling"),
+        choices=("static", "rolling", "nn"),
         default="static",
-        help="train the incumbent static family or the rolling challenger",
+        help="train the incumbent static family, rolling challenger, or NN challenger",
     )
     parser.add_argument(
         "--current-model",
@@ -131,11 +128,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help=argparse.SUPPRESS,
     )
     args = parser.parse_args(argv)
-    output = args.output or Path(
-        bot.SHADOW_ML_ROLLING_MODEL_FILE
-        if args.variant == "rolling"
-        else bot.SHADOW_ML_MODEL_FILE
-    )
+    default_outputs = {
+        "static": bot.SHADOW_ML_MODEL_FILE,
+        "rolling": bot.SHADOW_ML_ROLLING_MODEL_FILE,
+        "nn": bot.SHADOW_ML_NN_MODEL_FILE,
+    }
+    output = args.output or Path(default_outputs[str(args.variant)])
 
     if args.managed_worker and args.dry_run:
         parser.error("--managed-worker cannot be combined with --dry-run")
@@ -159,6 +157,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         if args.variant == "rolling":
             bot.SHADOW_ML_ROLLING_MODEL_FILE = current_model
+        elif args.variant == "nn":
+            bot.SHADOW_ML_NN_MODEL_FILE = current_model
         else:
             bot.SHADOW_ML_MODEL_FILE = current_model
         result = bot._train_shadow_ml_once_local(
@@ -190,6 +190,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             config=bot._shadow_ml_config(),
             now=train_now,
             lookback_days=rolling_lookback,
+        )
+    elif args.variant == "nn":
+        artifact = train_shadow_nn_model(
+            records,
+            config=bot._shadow_ml_config(),
+            now=train_now,
         )
     else:
         artifact = train_shadow_model(
