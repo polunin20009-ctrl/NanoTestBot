@@ -1127,6 +1127,9 @@ class AutomaticChampionController:
             payload = dict(_mapping(trigger.get("input")))
             payload["outcome_status"] = status
             payload["triggered_at_utc"] = trigger.get("triggered_at_utc")
+            # Phase triggers are combination matches; drought v2 uses them as
+            # the denominator (combo opportunities), not only floor passes.
+            payload["combination_matched"] = True
             if (
                 extract_bot_prob_to90(payload) is None
                 and extract_rolling_ml_prob_to90(payload) is None

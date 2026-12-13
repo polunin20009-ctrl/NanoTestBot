@@ -307,19 +307,27 @@ probability is missing, publication fails closed. Small hysteresis keeps each
 track's previous floor unless another eligible threshold improves that track's
 LCB by at least 0.5 percentage points.
 
-After LCB + hysteresis, the **live bot track** may apply drought relief so
-Telegram is not stuck on a sticky high floor when high probabilities disappear:
+After LCB + hysteresis, the **live bot track** runs drought v2 publish-floor
+management so Telegram is not stuck on a sticky high floor when the floor
+itself is the bottleneck:
 
+- dual floors: `lcb_selected_threshold` (trustworthy ceiling) and
+  `publish_floor` / `selected_threshold` (what Telegram uses)
 - window: last `drought_window_days` (default 3)
-- trigger: fewer than `drought_min_signals` (default 5) timed triggers with
-  `bot.prob_to90 >=` the LCB-selected floor (pending counts for volume)
-- action: ease at most one grid step within `drought_max_step_down` (default 1.0)
-- guard: the eased floor must stay eligible (`min_resolved`) and its historical
-  LCB may drop by at most `drought_max_lcb_drop` (default 0.02)
+- denominator: combination matches (phase triggers, including pending)
+- blame the floor only when `combo_match_count >= drought_min_combo_matches`
+  (default 5); if the combination itself is scarce, do not ease
+- ease when publish passes `< drought_min_signals` (default 5): at most one
+  grid step within `drought_max_step_down` (default 1.0)
+- recover slowly: after `drought_recover_ok_cycles` (default 2) healthy windows
+  with at least `drought_recover_signals` (default 8) passes, step publish up
+  toward LCB by at most `drought_max_step_up` (default 0.5)
+- guard: eased floors must stay eligible (`min_resolved`) and historical LCB
+  may drop by at most `drought_max_lcb_drop` (default 0.02)
+- LCB hysteresis warm-starts from `lcb_selected_threshold`, so a depressed
+  publish floor does not poison the next LCB decision
 
-The relieved `selected_threshold` is what `apply_publication_prob_gate` /
-Telegram publication uses. Rolling-ML shadow floors are never drought-eased.
-Calibration samples carry `triggered_at_utc` so the volume window is real.
+Rolling-ML shadow floors are never drought-managed.
 
 The manifest cache never accepts a lower generation or a corrupt update. While
 the process is alive it also rejects different content under the same
