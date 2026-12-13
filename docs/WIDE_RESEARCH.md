@@ -307,6 +307,20 @@ probability is missing, publication fails closed. Small hysteresis keeps each
 track's previous floor unless another eligible threshold improves that track's
 LCB by at least 0.5 percentage points.
 
+After LCB + hysteresis, the **live bot track** may apply drought relief so
+Telegram is not stuck on a sticky high floor when high probabilities disappear:
+
+- window: last `drought_window_days` (default 3)
+- trigger: fewer than `drought_min_signals` (default 3) timed triggers with
+  `bot.prob_to90 >=` the LCB-selected floor (pending counts for volume)
+- action: ease at most one grid step within `drought_max_step_down` (default 1.0)
+- guard: the eased floor must stay eligible (`min_resolved`) and its historical
+  LCB may drop by at most `drought_max_lcb_drop` (default 0.02)
+
+The relieved `selected_threshold` is what `apply_publication_prob_gate` /
+Telegram publication uses. Rolling-ML shadow floors are never drought-eased.
+Calibration samples carry `triggered_at_utc` so the volume window is real.
+
 The manifest cache never accepts a lower generation or a corrupt update. While
 the process is alive it also rejects different content under the same
 generation. Generations are strict integers starting at 1. After a clean start
