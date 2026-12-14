@@ -100,9 +100,10 @@ Nothing from this head is applied to Telegram.
 `ENABLE_SHADOW_ML_NN_CHALLENGER=true` and `SHADOW_ML_NN_AUTO_RETRAIN=true` by
 default: the same shadow-ML daemon trains and refreshes the NN artifact on the
 usual schedule (startup plus periodic scans; not after every outcome unless
-`SHADOW_ML_NN_RETRAIN_ON_OUTCOME=true`). Training uses a 60-day lookback so the
-worker does not join the full observation archive. Corrupt JSON lines in that
-archive are skipped. Manual override: `scripts/train_shadow_nn.py` or
+`SHADOW_ML_NN_RETRAIN_ON_OUTCOME=true`). Training uses a 30-day lookback and
+copies only journal archives whose rotation stamp falls inside that window, so
+the worker does not join the full multi-month archive. Corrupt JSON lines are
+skipped. Manual override: `scripts/train_shadow_nn.py` or
 `scripts/train_shadow_ml.py --variant nn`. Predictions never change Telegram or
 publication (`production_applied=false`).
 

@@ -235,6 +235,17 @@ def materialize_training_history(
                     pending_writes += 1
                 elif record_type == "observation_outcome":
                     stats["outcome_records"] += 1
+                    if min_created_at is not None:
+                        # Lookback training never keeps old observation payloads.
+                        # Skip orphan outcomes so the spool stays proportional to
+                        # the recent cohort instead of the full archive.
+                        kept = connection.execute(
+                            "SELECT 1 FROM observations WHERE observation_id = ? "
+                            "LIMIT 1",
+                            (observation_id,),
+                        ).fetchone()
+                        if kept is None:
+                            continue
                     outcome = raw.get("outcome")
                     connection.execute(
                         _OUTCOME_UPSERT,

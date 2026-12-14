@@ -129,7 +129,7 @@ def test_isolated_ml_parent_never_materializes_history(
     process_calls = []
 
     @contextmanager
-    def snapshot():
+    def snapshot(**kwargs):
         yield "/tmp/point-in-time-observation-history.jsonl"
 
     class Process:
@@ -363,7 +363,7 @@ def test_isolated_reputation_parent_never_materializes_history(
     process_calls = []
 
     @contextmanager
-    def snapshot():
+    def snapshot(**kwargs):
         yield "/tmp/point-in-time-decision-history.jsonl"
 
     class Process:
@@ -517,7 +517,7 @@ def test_invalid_ml_candidate_preserves_canonical_model(
     canonical.write_text("old-model", encoding="utf-8")
 
     @contextmanager
-    def snapshot():
+    def snapshot(**kwargs):
         yield str(tmp_path / "history.jsonl")
 
     class Process:
@@ -561,7 +561,7 @@ def test_reputation_invalidation_during_build_remains_dirty(
     }
 
     @contextmanager
-    def snapshot():
+    def snapshot(**kwargs):
         yield str(tmp_path / "decisions.jsonl")
 
     class Process:

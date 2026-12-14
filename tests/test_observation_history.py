@@ -7,6 +7,7 @@ import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 
 import NanoTest as bot
@@ -117,6 +118,31 @@ def test_observation_reader_ignores_generated_dot_export(
     assert [record["fixture_id"] for record in records] == [101]
 
 
+def test_observation_history_paths_skip_archives_older_than_lookback(
+    monkeypatch, tmp_path: Path
+) -> None:
+    path = _configure(monkeypatch, tmp_path)
+    old = tmp_path / "observation_history.20260701T010203000000Z.jsonl.gz"
+    recent = tmp_path / "observation_history.20261120T010203000000Z.jsonl.gz"
+    with gzip.open(old, "wt", encoding="utf-8") as handle:
+        handle.write(json.dumps(_observation(1, 46)) + "\n")
+    with gzip.open(recent, "wt", encoding="utf-8") as handle:
+        handle.write(json.dumps(_observation(2, 46)) + "\n")
+    path.write_text(json.dumps(_observation(3, 46)) + "\n", encoding="utf-8")
+
+    cutoff = datetime(2026, 11, 1, tzinfo=timezone.utc)
+    selected = [
+        os.path.basename(item)
+        for item in bot._observation_history_paths(
+            str(path), min_created_at_utc=cutoff
+        )
+    ]
+
+    assert "observation_history.20260701T010203000000Z.jsonl.gz" not in selected
+    assert "observation_history.20261120T010203000000Z.jsonl.gz" in selected
+    assert "observation_history.jsonl" in selected
+
+
 def test_observation_reader_skips_corrupt_and_oversized_lines(
     monkeypatch, tmp_path: Path
 ) -> None:
@@ -179,6 +205,25 @@ def test_shadow_ml_snapshot_copies_observation_archives(
     source_after = archive.stat()
     assert source_after.st_nlink == source_before.st_nlink
     assert source_after.st_ctime_ns == source_before.st_ctime_ns
+
+
+def test_shadow_ml_snapshot_lookback_skips_old_archives(
+    monkeypatch, tmp_path: Path
+) -> None:
+    path = _configure(monkeypatch, tmp_path)
+    old = tmp_path / "observation_history.20260725T010203000000Z.jsonl.gz"
+    with gzip.open(old, "wt", encoding="utf-8") as handle:
+        handle.write(json.dumps(_observation(101, 46)) + "\n")
+    path.write_text(json.dumps(_observation(202, 47)) + "\n", encoding="utf-8")
+
+    with bot._shadow_ml_history_snapshot(
+        lookback_days=30.0,
+        now=datetime(2026, 12, 14, tzinfo=timezone.utc),
+    ) as snapshot_path:
+        snapshot_dir = Path(snapshot_path).parent
+        assert Path(snapshot_path).exists()
+        assert not (snapshot_dir / old.name).exists()
+        assert (snapshot_dir / path.name).exists()
 
 
 def test_observation_joiner_uses_latest_schema_and_outcome_rank(

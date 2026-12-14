@@ -721,13 +721,15 @@ SHADOW_ML_NN_AUTO_RETRAIN = _parse_env_bool("SHADOW_ML_NN_AUTO_RETRAIN", True)
 SHADOW_ML_NN_RETRAIN_ON_OUTCOME = _parse_env_bool(
     "SHADOW_ML_NN_RETRAIN_ON_OUTCOME", False
 )
-# Same 60-day bound as rolling: a full-journal NN join OOMs the worker.
+# Bound NN training tighter than rolling: the publish head is heavier, and the
+# 8 GiB host only leaves ~2.5 GiB for the isolated worker.
+DEFAULT_NN_TRAIN_LOOKBACK_DAYS = 30.0
 SHADOW_ML_NN_TRAIN_LOOKBACK_DAYS = max(
     0.0,
     float(
         os.environ.get(
             "SHADOW_ML_NN_TRAIN_LOOKBACK_DAYS",
-            str(DEFAULT_ROLLING_TRAIN_LOOKBACK_DAYS),
+            str(DEFAULT_NN_TRAIN_LOOKBACK_DAYS),
         )
     ),
 )
@@ -17666,23 +17668,73 @@ def build_rolling_dynamics_seed_observation(
     return observation
 
 
-def _observation_history_paths(path: Optional[str] = None) -> List[str]:
+def _observation_history_archive_rotated_at(
+    candidate: str,
+    *,
+    stem: str,
+    extension: str,
+) -> Optional[datetime]:
+    """Parse the rotation stamp embedded in a timestamped journal archive name."""
+
+    prefix = stem + "."
+    if not candidate.startswith(prefix):
+        return None
+    if candidate.endswith(extension + ".gz"):
+        suffix = extension + ".gz"
+    elif candidate.endswith(extension):
+        suffix = extension
+    else:
+        return None
+    archive_part = candidate[len(prefix) : -len(suffix)]
+    timestamp = archive_part.split(".", 1)[0]
+    if not timestamp:
+        return None
+    for pattern in ("%Y%m%dT%H%M%S%fZ", "%Y%m%dT%H%M%SZ"):
+        try:
+            return datetime.strptime(timestamp, pattern).replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+    return None
+
+
+def _observation_history_paths(
+    path: Optional[str] = None,
+    *,
+    min_created_at_utc: Optional[datetime] = None,
+) -> List[str]:
+    """Return journal sources oldest→newest.
+
+    When ``min_created_at_utc`` is set, archives whose rotation stamp is strictly
+    older than the cutoff are skipped.  Rotation stamps mark when a file was
+    closed, so every row inside an older archive is also older than the cutoff.
+    The active file is always kept.
+    """
+
     active = os.path.abspath(path or OBSERVATION_HISTORY_FILE)
     parent = os.path.dirname(active) or os.curdir
     filename = os.path.basename(active)
     stem, extension = os.path.splitext(filename)
+    cutoff = min_created_at_utc
+    if isinstance(cutoff, datetime) and cutoff.tzinfo is None:
+        cutoff = cutoff.replace(tzinfo=timezone.utc)
     archives: List[str] = []
     try:
         for candidate in os.listdir(parent):
-            if (
-                candidate != filename
-                and _is_timestamped_jsonl_archive_name(
+            if candidate == filename or not _is_timestamped_jsonl_archive_name(
+                candidate,
+                stem=stem,
+                extension=extension,
+            ):
+                continue
+            if cutoff is not None:
+                rotated_at = _observation_history_archive_rotated_at(
                     candidate,
                     stem=stem,
                     extension=extension,
                 )
-            ):
-                archives.append(os.path.join(parent, candidate))
+                if rotated_at is not None and rotated_at < cutoff:
+                    continue
+            archives.append(os.path.join(parent, candidate))
     except FileNotFoundError:
         pass
     archives.sort()
@@ -17691,9 +17743,15 @@ def _observation_history_paths(path: Optional[str] = None) -> List[str]:
     return archives
 
 
-def iter_observation_history_records(path: Optional[str] = None):
+def iter_observation_history_records(
+    path: Optional[str] = None,
+    *,
+    min_created_at_utc: Optional[datetime] = None,
+):
     max_line_bytes = int(OBSERVATION_HISTORY_MAX_LINE_BYTES)
-    for source_path in _observation_history_paths(path):
+    for source_path in _observation_history_paths(
+        path, min_created_at_utc=min_created_at_utc
+    ):
         opener = gzip.open if source_path.endswith(".gz") else open
         try:
             with opener(source_path, "rt", encoding="utf-8") as handle:
@@ -19079,7 +19137,9 @@ def load_shadow_ml_training_history(
             days=days
         )
     return materialize_training_history(
-        iter_observation_history_records(path),
+        iter_observation_history_records(
+            path, min_created_at_utc=min_created_at
+        ),
         include_pending=False,
         min_created_at_utc=min_created_at,
     )
@@ -21012,13 +21072,43 @@ def _train_shadow_ml_once_local(
 
 
 @contextmanager
-def _shadow_ml_history_snapshot():
-    """Expose a stable point-in-time journal tree to an exec worker."""
+def _shadow_ml_history_snapshot(
+    *,
+    lookback_days: Optional[float] = None,
+    now: Optional[datetime] = None,
+):
+    """Expose a stable point-in-time journal tree to an exec worker.
+
+    When ``lookback_days`` is set, only the active journal and archives whose
+    rotation stamp falls inside the window are copied.  That keeps NN/rolling
+    workers from materializing the full multi-month archive into /tmp and RAM.
+    """
+
     active = os.path.abspath(OBSERVATION_HISTORY_FILE)
+    min_created_at: Optional[datetime] = None
+    try:
+        days = float(lookback_days) if lookback_days is not None else 0.0
+    except (TypeError, ValueError):
+        days = 0.0
+    if days > 0.0:
+        reference = now or datetime.now(timezone.utc)
+        if reference.tzinfo is None:
+            reference = reference.replace(tzinfo=timezone.utc)
+        min_created_at = reference.astimezone(timezone.utc) - timedelta(days=days)
+    sources = _observation_history_paths(
+        active, min_created_at_utc=min_created_at
+    )
+    logger.info(
+        "[SHADOW_ML_HISTORY_SNAPSHOT] lookback_days=%s cutoff=%s sources=%s "
+        "production_unchanged=true",
+        round(days, 6) if days > 0.0 else None,
+        min_created_at.isoformat() if min_created_at is not None else None,
+        len(sources),
+    )
     with tempfile.TemporaryDirectory(prefix="goalbot-shadow-ml-") as temporary:
         snapshot_active = os.path.join(temporary, os.path.basename(active))
         with _observation_history_lock, _observation_history_process_lock(active):
-            for source in _observation_history_paths(active):
+            for source in sources:
                 destination = os.path.join(temporary, os.path.basename(source))
                 # A hard link is not an isolated snapshot: creating/removing it
                 # changes the source inode ctime.  That metadata churn used to
@@ -21026,6 +21116,9 @@ def _shadow_ml_history_snapshot():
                 # trigger a full live rebuild.  Copy every source while both
                 # in-process and inter-process journal locks are held.
                 shutil.copy2(source, destination)
+            if not os.path.exists(snapshot_active):
+                # Keep the worker path stable even when only archives matched.
+                open(snapshot_active, "a", encoding="utf-8").close()
         yield snapshot_active
 
 
@@ -21135,7 +21228,15 @@ def _train_shadow_ml_once_isolated(
             canonical_model,
             prefix=candidate_prefix,
         ) as candidate_model:
-            with _shadow_ml_history_snapshot() as snapshot_path:
+            if variant == "rolling":
+                snapshot_lookback = float(SHADOW_ML_ROLLING_TRAIN_LOOKBACK_DAYS)
+            elif variant == "nn":
+                snapshot_lookback = float(SHADOW_ML_NN_TRAIN_LOOKBACK_DAYS)
+            else:
+                snapshot_lookback = None
+            with _shadow_ml_history_snapshot(
+                lookback_days=snapshot_lookback
+            ) as snapshot_path:
                 worker_environment = os.environ.copy()
                 worker_environment["GOALBOT_LIBRARY_MODE"] = "1"
                 worker_environment[
