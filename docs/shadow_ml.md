@@ -75,7 +75,42 @@ candidate staging files, and durable outputs:
 - feature profile `rolling_5m10m_v1`;
 - artifact role `rolling_challenger`.
 
-It requires a previously frozen rolling block with the supported schema and
+## Residual MLP challenger (shadow only)
+
+A third parallel track tests a tiny standard-library neural network on the
+same incumbent feature contract as `residual_logistic_stdlib_v1`. Algorithm
+family: `residual_mlp_stdlib_v1`. The production probability remains the logit
+offset; with zero output weights the network collapses to the current bot.
+
+Outputs:
+
+- `stats/shadow_ml_nn_model.json`;
+- `data/shadow_ml_nn_predictions.jsonl`;
+- feature profile `incumbent_plus_decision_v1`;
+- artifact role `nn_challenger`.
+
+The NN also trains a shadow-only **publish** head (`recommend_publish`). It sees
+frozen decision thresholds and gates (to90 floor, next15 floor, margins, live
+gate, readiness, channel filter, rolling-ML primary, router numbers) plus the
+usual live features. It does **not** see `final_decision`, Telegram delivery, or
+outcomes as features. The label is still whether a goal happened by 90, so the
+head answers “would this have been a good signal?”, not “copy the current bot”.
+Nothing from this head is applied to Telegram.
+
+`ENABLE_SHADOW_ML_NN_CHALLENGER=true` and `SHADOW_ML_NN_AUTO_RETRAIN=true` by
+default: the same shadow-ML daemon trains and refreshes the NN artifact on the
+usual schedule (startup plus periodic scans; not after every outcome unless
+`SHADOW_ML_NN_RETRAIN_ON_OUTCOME=true`). Training uses a 30-day lookback and
+copies only journal archives whose rotation stamp falls inside that window, so
+the worker does not join the full multi-month archive. The publish head keeps
+all incumbent live features plus a capped, deterministic budget of extra
+decision/gate keys (default 48 numeric / 16 categorical). Fit knobs default to
+36 epochs with patience 5; the isolated NN worker timeout defaults to 3600s and
+the address-space cap to 2560 MiB. Corrupt JSON lines are skipped. Manual
+override: `scripts/train_shadow_nn.py` or `scripts/train_shadow_ml.py --variant nn`.
+Predictions never change Telegram or publication (`production_applied=false`).
+
+The rolling challenger requires a previously frozen rolling block with the supported schema and
 `production_applied=false`. A row is not accepted when that whole block is
 missing or incompatible. A missing individual 5- or 10-minute window remains
 eligible and is represented with explicit availability and missing flags; it
