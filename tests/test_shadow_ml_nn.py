@@ -148,3 +148,34 @@ def test_publish_features_see_thresholds_not_bot_verdict() -> None:
     assert "decision.block_reason" not in categorical
     assert not any(key.startswith("telegram") for key in numeric)
     assert not any(key.startswith("telegram") for key in categorical)
+
+
+def test_publish_feature_budget_is_capped_deterministically() -> None:
+    observation = _observation(7, next15=True, to90=True)
+    observation["decision"] = {
+        f"threshold_{index}": float(index) for index in range(80)
+    }
+    observation["gates"] = {
+        f"gate_{index}": index % 2 == 0 for index in range(40)
+    }
+    knobs = _nn_knobs(
+        max_publish_extra_numeric=8,
+        max_publish_extra_categorical=4,
+    )
+    first_numeric, first_categorical = _publish_feature_values(
+        observation, knobs=knobs
+    )
+    second_numeric, second_categorical = _publish_feature_values(
+        observation, knobs=knobs
+    )
+    base_numeric, base_categorical = core._feature_values(observation)
+    extra_numeric = sorted(
+        key for key in first_numeric if key not in base_numeric
+    )
+    extra_categorical = sorted(
+        key for key in first_categorical if key not in base_categorical
+    )
+    assert len(extra_numeric) <= 8
+    assert len(extra_categorical) <= 4
+    assert first_numeric == second_numeric
+    assert first_categorical == second_categorical

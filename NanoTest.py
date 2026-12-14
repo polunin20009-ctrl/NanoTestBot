@@ -1621,6 +1621,17 @@ SHADOW_ML_TRAIN_SUBPROCESS_TIMEOUT_SECONDS = max(
         )
     ),
 )
+# First NN fit (publish head + three targets) needs more wall clock than the
+# logistic incumbent even after the 30-day lookback and publish-feature cap.
+SHADOW_ML_NN_TRAIN_SUBPROCESS_TIMEOUT_SECONDS = max(
+    int(SHADOW_ML_TRAIN_SUBPROCESS_TIMEOUT_SECONDS),
+    int(
+        os.environ.get(
+            "SHADOW_ML_NN_TRAIN_SUBPROCESS_TIMEOUT_SECONDS",
+            "3600",
+        )
+    ),
+)
 SHADOW_ML_WORKER_MEMORY_LIMIT_MB = max(
     512,
     int(os.environ.get("SHADOW_ML_WORKER_MEMORY_LIMIT_MB", "5120")),
@@ -2244,13 +2255,15 @@ def log_feature_flags() -> None:
     logger.info(
         "[SHADOW_ML_NN_CONFIG] enabled=%s challenger_shadow_only=true "
         "retrain_on_outcome=%s auto_retrain=%s train_lookback_days=%s "
-        "worker_memory_limit_mb=%s feature_profile=%s model_file=%s "
+        "worker_memory_limit_mb=%s worker_timeout_seconds=%s "
+        "feature_profile=%s model_file=%s "
         "predictions_file=%s rotate_max_bytes=%s",
         ENABLE_SHADOW_ML_NN_CHALLENGER,
         SHADOW_ML_NN_RETRAIN_ON_OUTCOME,
         SHADOW_ML_NN_AUTO_RETRAIN,
         SHADOW_ML_NN_TRAIN_LOOKBACK_DAYS,
         SHADOW_ML_NN_WORKER_MEMORY_LIMIT_MB,
+        SHADOW_ML_NN_TRAIN_SUBPROCESS_TIMEOUT_SECONDS,
         NN_FEATURE_PROFILE,
         SHADOW_ML_NN_MODEL_FILE,
         SHADOW_ML_NN_PREDICTIONS_FILE,
@@ -19891,6 +19904,12 @@ def _shadow_ml_worker_log_tags(variant: str) -> Tuple[str, str]:
     return "SHADOW_ML_WORKER", "SHADOW_ML_WORKER_ERROR"
 
 
+def _shadow_ml_train_subprocess_timeout_seconds(variant: str) -> int:
+    if str(variant) == "nn":
+        return int(SHADOW_ML_NN_TRAIN_SUBPROCESS_TIMEOUT_SECONDS)
+    return int(SHADOW_ML_TRAIN_SUBPROCESS_TIMEOUT_SECONDS)
+
+
 def _shadow_ml_worker_memory_limit_mb(variant: str) -> int:
     if str(variant) == "rolling":
         return int(SHADOW_ML_ROLLING_WORKER_MEMORY_LIMIT_MB)
@@ -21266,9 +21285,12 @@ def _train_shadow_ml_once_isolated(
                         text=True,
                     )
                     _shadow_ml_active_process = process
+                worker_timeout_seconds = float(
+                    _shadow_ml_train_subprocess_timeout_seconds(variant)
+                )
                 try:
                     stdout, stderr = process.communicate(
-                        timeout=float(SHADOW_ML_TRAIN_SUBPROCESS_TIMEOUT_SECONDS)
+                        timeout=worker_timeout_seconds
                     )
                 except subprocess.TimeoutExpired:
                     _terminate_subprocess(process)
@@ -21277,7 +21299,7 @@ def _train_shadow_ml_once_isolated(
                         "[%s] trigger=%s reason=timeout timeout_seconds=%s production_unchanged=true",
                         worker_error_tag,
                         trigger,
-                        SHADOW_ML_TRAIN_SUBPROCESS_TIMEOUT_SECONDS,
+                        int(worker_timeout_seconds),
                     )
                     return result
             if process.returncode != 0:

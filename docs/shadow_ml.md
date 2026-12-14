@@ -102,10 +102,13 @@ default: the same shadow-ML daemon trains and refreshes the NN artifact on the
 usual schedule (startup plus periodic scans; not after every outcome unless
 `SHADOW_ML_NN_RETRAIN_ON_OUTCOME=true`). Training uses a 30-day lookback and
 copies only journal archives whose rotation stamp falls inside that window, so
-the worker does not join the full multi-month archive. Corrupt JSON lines are
-skipped. Manual override: `scripts/train_shadow_nn.py` or
-`scripts/train_shadow_ml.py --variant nn`. Predictions never change Telegram or
-publication (`production_applied=false`).
+the worker does not join the full multi-month archive. The publish head keeps
+all incumbent live features plus a capped, deterministic budget of extra
+decision/gate keys (default 48 numeric / 16 categorical). Fit knobs default to
+36 epochs with patience 5; the isolated NN worker timeout defaults to 3600s and
+the address-space cap to 2560 MiB. Corrupt JSON lines are skipped. Manual
+override: `scripts/train_shadow_nn.py` or `scripts/train_shadow_ml.py --variant nn`.
+Predictions never change Telegram or publication (`production_applied=false`).
 
 The rolling challenger requires a previously frozen rolling block with the supported schema and
 `production_applied=false`. A row is not accepted when that whole block is

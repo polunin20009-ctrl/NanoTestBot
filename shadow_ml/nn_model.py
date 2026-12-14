@@ -34,6 +34,20 @@ _PUBLISH_SKIP_KEYS = {
 }
 
 
+@dataclass(frozen=True)
+class ShadowNNTrainingKnobs:
+    """Architecture knobs kept separate from the frozen ShadowMLConfig."""
+
+    hidden_size: int = 8
+    hidden_l2: float = 0.02
+    # Pure-Python full-batch Adam is slow on wide publish heads; keep the
+    # first fit inside the isolated worker wall-clock budget on an 8 GiB host.
+    max_epochs: int = 36
+    convergence_patience: int = 5
+    max_publish_extra_numeric: int = 48
+    max_publish_extra_categorical: int = 16
+
+
 def _flatten_decision_value(
     prefix: str,
     value: Any,
@@ -67,8 +81,37 @@ def _flatten_decision_value(
         categorical[prefix] = value
 
 
+def _cap_publish_extras(
+    base_numeric: Mapping[str, float],
+    base_categorical: Mapping[str, str],
+    full_numeric: Mapping[str, float],
+    full_categorical: Mapping[str, str],
+    knobs: ShadowNNTrainingKnobs,
+) -> tuple[Dict[str, float], Dict[str, str]]:
+    """Keep incumbent features plus a deterministic publish-gate budget."""
+
+    numeric = dict(base_numeric)
+    categorical = dict(base_categorical)
+    extra_numeric = sorted(
+        key
+        for key in full_numeric.keys()
+        if key not in base_numeric
+    )[: max(0, int(knobs.max_publish_extra_numeric))]
+    extra_categorical = sorted(
+        key
+        for key in full_categorical.keys()
+        if key not in base_categorical
+    )[: max(0, int(knobs.max_publish_extra_categorical))]
+    for key in extra_numeric:
+        numeric[key] = float(full_numeric[key])
+    for key in extra_categorical:
+        categorical[key] = str(full_categorical[key])
+    return numeric, categorical
+
+
 def _publish_feature_values(
     record: Mapping[str, Any],
+    knobs: Optional[ShadowNNTrainingKnobs] = None,
 ) -> tuple[Dict[str, float], Dict[str, str]]:
     """Incumbent live features plus frozen decision thresholds and gates.
 
@@ -76,7 +119,10 @@ def _publish_feature_values(
     the publish head cannot simply copy the live bot.
     """
 
-    numeric, categorical = core._feature_values(record)
+    selected = knobs or ShadowNNTrainingKnobs()
+    base_numeric, base_categorical = core._feature_values(record)
+    numeric = dict(base_numeric)
+    categorical = dict(base_categorical)
     for key in (
         "probabilities",
         "decision",
@@ -93,15 +139,22 @@ def _publish_feature_values(
     router = core._as_mapping(core._as_mapping(record.get("decision")).get("wide_research_router"))
     if router:
         _flatten_decision_value("router", router, numeric, categorical)
-    return numeric, categorical
+    return _cap_publish_extras(
+        base_numeric,
+        base_categorical,
+        numeric,
+        categorical,
+        selected,
+    )
 
 
 def _nn_feature_values(
     record: Mapping[str, Any],
     target: str,
+    knobs: Optional[ShadowNNTrainingKnobs] = None,
 ) -> tuple[Dict[str, float], Dict[str, str]]:
     if target == PUBLISH_TARGET:
-        return _publish_feature_values(record)
+        return _publish_feature_values(record, knobs=knobs)
     return core._feature_values(record)
 
 
@@ -117,12 +170,16 @@ def _nn_base_probability(
 def _nn_target_samples(
     eligible: Sequence[Mapping[str, Any]],
     target: str,
+    knobs: Optional[ShadowNNTrainingKnobs] = None,
 ) -> List[Dict[str, Any]]:
     sample_target = "to90" if target == PUBLISH_TARGET else target
+    selected = knobs or ShadowNNTrainingKnobs()
     return core._build_target_samples(
         eligible,
         sample_target,
-        feature_extractor=lambda record: _nn_feature_values(record, target),
+        feature_extractor=lambda record: _nn_feature_values(
+            record, target, knobs=selected
+        ),
     )
 
 
@@ -132,14 +189,6 @@ def _nn_label_field(target: str) -> str:
     if target == PUBLISH_TARGET:
         return "outcome.goal_to90_normal_time"
     return "outcome.goal_to90_normal_time"
-
-
-@dataclass(frozen=True)
-class ShadowNNTrainingKnobs:
-    """Architecture knobs kept separate from the frozen ShadowMLConfig."""
-
-    hidden_size: int = 8
-    hidden_l2: float = 0.02
 
 
 def _mlp_hidden(
@@ -247,7 +296,9 @@ def _fit_residual_mlp(
             cursor += 1
         intercept = float(flat[cursor])
 
-    for epoch in range(1, config.max_epochs + 1):
+    max_epochs = max(1, int(knobs.max_epochs))
+    convergence_patience = max(1, int(knobs.convergence_patience))
+    for epoch in range(1, max_epochs + 1):
         grad_flat = [0.0] * param_count
         data_loss = 0.0
         for sample, vector, sample_weight in zip(samples, vectors, weights):
@@ -329,7 +380,7 @@ def _fit_residual_mlp(
             config.convergence_tolerance * max(1.0, abs(previous_loss))
         ):
             stable_epochs += 1
-            if stable_epochs >= config.convergence_patience:
+            if stable_epochs >= convergence_patience:
                 break
         else:
             stable_epochs = 0
@@ -617,7 +668,7 @@ def train_shadow_nn_model(
     targets = {
         target: _train_target_nn(
             target,
-            _nn_target_samples(eligible, target),
+            _nn_target_samples(eligible, target, knobs=selected_knobs),
             split,
             selected_config,
             selected_knobs,
