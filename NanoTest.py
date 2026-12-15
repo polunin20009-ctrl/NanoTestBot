@@ -993,11 +993,12 @@ WIDE_RESEARCH_WORKER_TIMEOUT_SECONDS = max(
     300,
     int(os.environ.get("WIDE_RESEARCH_WORKER_TIMEOUT_SECONDS", "5400")),
 )
-# Precision discovery last completed near the shared 90-minute ceiling; with more
-# history it now times out. Give that profile a higher dedicated timeout.
+# Precision discovery previously timed out at 9000s on this 8 GiB host once the
+# journal grew past the Nov-2024 fit. Keep a dedicated ceiling a bit above the
+# lean budget's expected runtime, not an unbounded overnight hold.
 WIDE_RESEARCH_PRECISION_WORKER_TIMEOUT_SECONDS = max(
     int(WIDE_RESEARCH_WORKER_TIMEOUT_SECONDS),
-    int(os.environ.get("WIDE_RESEARCH_PRECISION_WORKER_TIMEOUT_SECONDS", "9000")),
+    int(os.environ.get("WIDE_RESEARCH_PRECISION_WORKER_TIMEOUT_SECONDS", "10800")),
 )
 WIDE_RESEARCH_WORKER_MEMORY_LIMIT_MB = max(
     512,
@@ -1183,11 +1184,13 @@ WIDE_RESEARCH_PRECISION_DISCOVERY_TOP_N = max(
         ),
     ),
 )
+# Lean defaults: the previous 100k/beam-96 search completed in ~2.4h on
+# 2026-11-24 and now consistently hits the worker wall-clock on this host.
 WIDE_RESEARCH_PRECISION_BEAM_WIDTH = max(
     16,
     min(
         128,
-        int(os.environ.get("WIDE_RESEARCH_PRECISION_BEAM_WIDTH", "96")),
+        int(os.environ.get("WIDE_RESEARCH_PRECISION_BEAM_WIDTH", "64")),
     ),
 )
 WIDE_RESEARCH_PRECISION_MAX_CONJUNCTION_SIZE = max(
@@ -1207,14 +1210,14 @@ WIDE_RESEARCH_PRECISION_EVALUATION_BUDGET = max(
         200000,
         int(
             os.environ.get(
-                "WIDE_RESEARCH_PRECISION_EVALUATION_BUDGET", "100000"
+                "WIDE_RESEARCH_PRECISION_EVALUATION_BUDGET", "50000"
             )
         ),
     ),
 )
 WIDE_RESEARCH_PRECISION_DEPTH_BUDGETS = _parse_env_int_tuple(
     "WIDE_RESEARCH_PRECISION_DEPTH_BUDGETS",
-    (1000, 15000, 16000, 16000, 14000, 13000, 13000, 12000),
+    (500, 7500, 8000, 8000, 7000, 6500, 6500, 6000),
 )
 WIDE_RESEARCH_PRECISION_MIN_TRAIN_SUPPORT = max(
     1,
@@ -1275,7 +1278,7 @@ WIDE_RESEARCH_PRECISION_PORTFOLIO_BEAM_WIDTH = max(
         256,
         int(
             os.environ.get(
-                "WIDE_RESEARCH_PRECISION_PORTFOLIO_BEAM_WIDTH", "128"
+                "WIDE_RESEARCH_PRECISION_PORTFOLIO_BEAM_WIDTH", "64"
             )
         ),
     ),
