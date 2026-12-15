@@ -153,3 +153,124 @@ def test_ops_status_champion_and_nn_collecting(tmp_path: Path) -> None:
     table = render_ops_status_table(report)
     assert "Discovery profile" not in table
     assert "Поиск точных комбинаций" in table
+
+
+def test_ops_status_thin_spots_storage_journals_and_allow(tmp_path: Path) -> None:
+    now = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+    data = tmp_path / "data"
+    stats = tmp_path / "stats"
+    data.mkdir()
+    stats.mkdir()
+
+    # Small reconcile index stays ok; oversized market index is watch.
+    (data / "observation_history.jsonl.reconcile.sqlite3").write_bytes(b"x" * 100)
+    market_index = data / "market_benchmark.jsonl.index.sqlite3"
+    market_index.write_bytes(b"0")
+    # Avoid allocating multi-GiB in the test: stub size via fake file + monkeypatch
+    # is heavier than needed; instead write a marker and assert the missing/empty
+    # path. We validate thresholds with a tiny file and a patched size helper below.
+    (data / "observation_history.jsonl").write_text("{}\n", encoding="utf-8")
+    (data / "decision_snapshots.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "record_type": "decision",
+                        "created_at_utc": "2026-12-15T10:00:00+00:00",
+                        "decision_key": "1:46:WINDOW_1:ALLOW:v3",
+                        "decision": {
+                            "final_decision": "ALLOW",
+                            "active_publication_allow": True,
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "record_type": "outcome",
+                        "created_at_utc": "2026-12-15T11:00:00+00:00",
+                        "decision_key": "1:46:WINDOW_1:ALLOW:v3",
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (data / "market_benchmark.jsonl").write_text("{}\n", encoding="utf-8")
+    (data / "shadow_candidates.jsonl").write_text("{}\n", encoding="utf-8")
+    (data / "shadow_ml_nn_predictions.jsonl").write_text("{}\n", encoding="utf-8")
+    _write(
+        stats / "shadow_ml_nn_model.json",
+        {"status": "offline_ready", "production_applied": False, "targets": {}},
+    )
+    _write(
+        stats / "league_2h_stats.json",
+        {"updated_at_utc": "2026-12-15T11:00:00+00:00"},
+    )
+    # Create enough archives to trip the watch threshold (>=120).
+    for idx in range(125):
+        (data / f"observation_history.2026-01-01.{idx:03d}.jsonl.gz").write_bytes(
+            b"gz"
+        )
+
+    import ops_status.board as board
+
+    real_path_size = board._path_size
+
+    def fake_path_size(path: Path) -> int:
+        name = path.name
+        if name.endswith("market_benchmark.jsonl.index.sqlite3"):
+            return 5 * 1024 ** 3
+        if name.endswith("observation_history.jsonl.reconcile.sqlite3"):
+            return 9 * 1024 ** 3
+        return real_path_size(path)
+
+    board._path_size = fake_path_size  # type: ignore[assignment]
+    try:
+        report = evaluate_ops_status(tmp_path, now=now)
+    finally:
+        board._path_size = real_path_size  # type: ignore[assignment]
+
+    by_id = {row["id"]: row for row in report["rows"]}
+    assert report["schema_version"] == "ops_status_v2"
+    assert by_id["storage.reconcile_index"]["status"] == "fix"
+    assert "раздулся" in by_id["storage.reconcile_index"]["summary"]
+    assert by_id["storage.market_benchmark_index"]["status"] == "watch"
+    assert by_id["storage.observation_archives"]["status"] == "watch"
+    assert by_id["publication.last_allow"]["status"] == "ok"
+    assert "ALLOW" in by_id["publication.last_allow"]["summary"]
+    assert by_id["journals.decision_snapshots"]["status"] == "ok"
+    assert by_id["journals.market_benchmark"]["status"] == "ok"
+    assert by_id["shadow_ml.nn_predictions"]["status"] == "ok"
+    assert by_id["factors.league_2h_stats"]["status"] == "ok"
+    table = render_ops_status_table(report)
+    assert "Индекс сверки наблюдений" in table
+    assert "Архивы журнала наблюдений" in table
+
+
+def test_ops_status_long_running_discovery_becomes_watch(tmp_path: Path) -> None:
+    now = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "observation_history.jsonl").write_text("{}\n", encoding="utf-8")
+    _write(
+        tmp_path / "stats" / "research_health.json",
+        {
+            "overall": "ok",
+            "evaluated_at": "2026-12-15T11:30:00Z",
+            "counts": {"critical": 0, "warning": 0, "ok": 1, "skipped": 0},
+            "checks": [
+                {
+                    "id": "discovery.precision_shadow",
+                    "level": "ok",
+                    "message": "Discovery is running.",
+                    "metrics": {"running_since": "2026-12-15T08:30:00Z"},
+                }
+            ],
+        },
+    )
+    report = evaluate_ops_status(tmp_path, now=now)
+    by_id = {row["id"]: row for row in report["rows"]}
+    row = by_id["research.discovery.precision_shadow"]
+    assert row["status"] == "watch"
+    assert "идёт уже" in row["summary"]
+    assert "Discovery is running" not in row["summary"]

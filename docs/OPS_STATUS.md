@@ -1,11 +1,19 @@
 # Ops status board
 
-Read-only сводка по живым контурам бота: чемпион/LCB/drought, research
-discovery/pools, shadow ML (static/rolling/NN), reputation, диск, `/tmp`,
-память и systemd.
+Read-only сводка по живым контурам бота и по «тонким местам», которые
+со временем могут сломаться даже если сейчас всё зелёное:
+
+- чемпион / LCB / drought и давность последнего ALLOW
+- research discovery/pools, очередь retries, незакрытые исходы
+- долгие discovery-воркеры (running hours)
+- shadow ML (static/rolling/NN) + свежесть prediction-журналов
+- факторы / reputation / 2H-статы / ROI-леджер
+- журналы: observations, decision snapshots, market benchmark, shadow candidates
+- хранилище: multi-GiB SQLite-индексы, сумма research DB, архивы `.jsonl.gz`
+- ресурсы: диск, `/tmp`, память, systemd
 
 Не меняет Telegram, не пишет в research SQLite и не промоутит модели. Только
-читает уже существующие отчёты под корнем проекта и ставит метки:
+читает уже существующие отчёты/файлы под корнем проекта и ставит метки:
 
 | Статус | Значение |
 |--------|----------|
@@ -16,6 +24,8 @@ discovery/pools, shadow ML (static/rolling/NN), reputation, диск, `/tmp`,
 
 Колонки «Что» и «Коротко» всегда на понятном русском: без сырых
 английских сообщений research-health и без внутренних кодов статусов.
+
+Схема отчёта: `ops_status_v2`.
 
 ## Команда
 
