@@ -342,11 +342,11 @@ def _research_check_summary(
 
     if check_id.startswith("discovery."):
         name = {
-            "discovery.precision_shadow": "точного",
-            "discovery.rare_precision_shadow": "редко-точного",
-            "discovery.exact_four_shadow": "4-факторного",
-            "discovery.primary": "основного",
-        }.get(check_id, "исследовательского")
+            "discovery.precision_shadow": "точных",
+            "discovery.rare_precision_shadow": "редко-точных",
+            "discovery.exact_four_shadow": "4-факторных",
+            "discovery.primary": "основных",
+        }.get(check_id, "исследовательских")
         if level == "ok":
             return f"поиск {name} правил идёт по расписанию"
         if level == "critical":
