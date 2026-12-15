@@ -302,18 +302,18 @@ def test_precision_worker_has_deep_budget_cadence_and_never_production(
         "WIDE_RESEARCH_PRECISION_MAX_SHADOW_RULES": 40,
         "WIDE_RESEARCH_PRECISION_DISCOVERY_TOP_N": 20,
         "WIDE_RESEARCH_PRECISION_MAX_DB_BYTES": 99999999,
-        "WIDE_RESEARCH_PRECISION_BEAM_WIDTH": 96,
+        "WIDE_RESEARCH_PRECISION_BEAM_WIDTH": 64,
         "WIDE_RESEARCH_PRECISION_MAX_CONJUNCTION_SIZE": 8,
-        "WIDE_RESEARCH_PRECISION_EVALUATION_BUDGET": 100000,
+        "WIDE_RESEARCH_PRECISION_EVALUATION_BUDGET": 50000,
         "WIDE_RESEARCH_PRECISION_DEPTH_BUDGETS": (
-            1000,
-            15000,
-            16000,
-            16000,
-            14000,
-            13000,
-            13000,
-            12000,
+            500,
+            7500,
+            8000,
+            8000,
+            7000,
+            6500,
+            6500,
+            6000,
         ),
         "WIDE_RESEARCH_PRECISION_MIN_TRAIN_SUPPORT": 12,
         "WIDE_RESEARCH_PRECISION_MIN_VALIDATION_SUPPORT": 4,
@@ -322,7 +322,7 @@ def test_precision_worker_has_deep_budget_cadence_and_never_production(
         "WIDE_RESEARCH_PRECISION_PREFERRED_SIGNALS_PER_WEEK": 12.5,
         "WIDE_RESEARCH_PRECISION_MAX_SIGNALS_PER_WEEK": 15.0,
         "WIDE_RESEARCH_PRECISION_PORTFOLIO_MAX_RULES": 10,
-        "WIDE_RESEARCH_PRECISION_PORTFOLIO_BEAM_WIDTH": 128,
+        "WIDE_RESEARCH_PRECISION_PORTFOLIO_BEAM_WIDTH": 64,
     }
     for name, value in values.items():
         monkeypatch.setattr(bot, name, value)
@@ -338,12 +338,14 @@ def test_precision_worker_has_deep_budget_cadence_and_never_production(
     assert command[command.index("--selection-mode") + 1] == "precision_first"
     assert command[command.index("--min-conjunction-size") + 1] == "2"
     assert command[command.index("--max-conjunction-size") + 1] == "8"
-    assert command[command.index("--evaluation-budget") + 1] == "100000"
+    assert command[command.index("--evaluation-budget") + 1] == "50000"
+    assert command[command.index("--beam-width") + 1] == "64"
     assert command[command.index("--max-shadow-rules") + 1] == "40"
     assert command[command.index("--top-n") + 1] == "20"
     assert command[command.index("--depth-evaluation-budgets") + 1] == (
-        "1000,15000,16000,16000,14000,13000,13000,12000"
+        "500,7500,8000,8000,7000,6500,6500,6000"
     )
+    assert command[command.index("--portfolio-beam-width") + 1] == "64"
     assert command[command.index("--min-signals-per-week") + 1] == "10.0"
     assert command[command.index("--preferred-signals-per-week") + 1] == "12.5"
     assert command[command.index("--max-signals-per-week") + 1] == "15.0"

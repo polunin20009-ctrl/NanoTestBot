@@ -494,15 +494,20 @@ Telegram routing impossible until a separately reviewed policy is implemented.
 | `WIDE_RESEARCH_PRECISION_OUTPUT_DIR` | `reports/wide_research_precision` |
 | `WIDE_RESEARCH_PRECISION_MAX_SHADOW_RULES` | `40` |
 | `WIDE_RESEARCH_PRECISION_DISCOVERY_TOP_N` | `20` |
-| `WIDE_RESEARCH_PRECISION_BEAM_WIDTH` | `96` |
+| `WIDE_RESEARCH_PRECISION_BEAM_WIDTH` | `64` |
 | `WIDE_RESEARCH_PRECISION_MAX_CONJUNCTION_SIZE` | `8` |
-| `WIDE_RESEARCH_PRECISION_EVALUATION_BUDGET` | `100000` |
-| `WIDE_RESEARCH_PRECISION_DEPTH_BUDGETS` | `1000,15000,16000,16000,14000,13000,13000,12000` |
+| `WIDE_RESEARCH_PRECISION_EVALUATION_BUDGET` | `50000` |
+| `WIDE_RESEARCH_PRECISION_DEPTH_BUDGETS` | `500,7500,8000,8000,7000,6500,6500,6000` |
 | `WIDE_RESEARCH_PRECISION_MIN_SIGNALS_PER_WEEK` | `10.0` |
 | `WIDE_RESEARCH_PRECISION_PREFERRED_SIGNALS_PER_WEEK` | `12.5` |
 | `WIDE_RESEARCH_PRECISION_MAX_SIGNALS_PER_WEEK` | `15.0` |
 | `WIDE_RESEARCH_PRECISION_PORTFOLIO_MAX_RULES` | `10` |
-| `WIDE_RESEARCH_PRECISION_PORTFOLIO_BEAM_WIDTH` | `128` |
+| `WIDE_RESEARCH_PRECISION_PORTFOLIO_BEAM_WIDTH` | `64` |
+| `WIDE_RESEARCH_PRECISION_WORKER_TIMEOUT_SECONDS` | `10800` |
+
+Lean precision defaults above are sized for the 8 GiB test host: the previous
+100k/beam-96 search completed in ~2.4 h on 2026-11-24 and then started timing
+out once the journal grew. Shadow-only behaviour is unchanged.
 
 Database and artifact paths must remain below the project root, must not be
 symlinks where prohibited, and must not overlap live observation/prediction
