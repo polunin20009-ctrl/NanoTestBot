@@ -1238,14 +1238,16 @@ WIDE_RESEARCH_PRECISION_EVALUATION_BUDGET = max(
         200000,
         int(
             os.environ.get(
-                "WIDE_RESEARCH_PRECISION_EVALUATION_BUDGET", "50000"
+                # Depth-1 must cover every atomic clause (~512 today); 500 truncates
+                # and the worker then fails closed after a full lean search.
+                "WIDE_RESEARCH_PRECISION_EVALUATION_BUDGET", "51000"
             )
         ),
     ),
 )
 WIDE_RESEARCH_PRECISION_DEPTH_BUDGETS = _parse_env_int_tuple(
     "WIDE_RESEARCH_PRECISION_DEPTH_BUDGETS",
-    (500, 7500, 8000, 8000, 7000, 6500, 6500, 6000),
+    (1000, 7500, 8000, 8000, 7000, 6500, 6500, 6000),
 )
 WIDE_RESEARCH_PRECISION_MIN_TRAIN_SUPPORT = max(
     1,
