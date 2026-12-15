@@ -104,4 +104,9 @@ expressions section in `WIDE_RESEARCH.md` for timing and validation contracts.
 - `MARKET_BENCHMARK_JOURNAL_FILE=data/market_benchmark.jsonl`
 - `MARKET_BENCHMARK_INDEX_FILE=data/market_benchmark.jsonl.index.sqlite3`
 - `MARKET_BENCHMARK_ROTATE_MAX_BYTES=52428800`
+- `MARKET_BENCHMARK_INDEX_PAYLOAD_LOOKBACK_DAYS=14` — derived SQLite keeps all
+  dedupe keys but only recent `payload_json` (JSONL + gzip archives stay intact)
+- `MARKET_BENCHMARK_INDEX_COMPACT_BYTES=4294967296` — maint/compaction rebuilds
+  the sidecar when it exceeds this size; never deletes journals/archives
+- `STORAGE_SIDECAR_CLEANUP_INTERVAL_SECONDS=21600`
 - `MARKET_BENCHMARK_CANONICAL_OUTCOME_FILE=` (report-only override)

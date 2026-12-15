@@ -23,6 +23,14 @@ except ImportError:  # pragma: no cover
 PathLike = Union[str, os.PathLike[str]]
 logger = logging.getLogger(__name__)
 
+# Derived SQLite sidecars may keep every record_key for append-once dedupe while
+# only retaining recent payloads for causal quote lookup.  JSONL + gzip archives
+# remain the source of truth and are never deleted by compaction.
+INDEX_SCHEMA_VERSION = 2
+# 0 keeps every payload (legacy behavior). Production sets a positive window via
+# MARKET_BENCHMARK_INDEX_PAYLOAD_LOOKBACK_DAYS so historical JSON is omitted.
+DEFAULT_PAYLOAD_LOOKBACK_DAYS = 0.0
+
 
 def _absolute(path: PathLike) -> str:
     return os.path.realpath(
@@ -140,6 +148,11 @@ class AppendOnlyMarketJournal:
     JSONL and gzip archives remain the source of truth.  SQLite contains no
     authoritative state; it is rebuilt whenever journal file signatures do
     not match.  Therefore no unbounded set of record keys is retained in RAM.
+
+    Compaction keeps every ``record_key`` for dedupe, but drops ``payload_json``
+    for rows older than ``payload_lookback_days``.  Live quote lookup only needs
+    a short causal window, so historical payloads are safe to omit from the
+    sidecar while archives stay intact on disk.
     """
 
     def __init__(
@@ -148,11 +161,13 @@ class AppendOnlyMarketJournal:
         *,
         rotate_max_bytes: int = 50 * 1024 * 1024,
         index_path: Optional[PathLike] = None,
+        payload_lookback_days: float = DEFAULT_PAYLOAD_LOOKBACK_DAYS,
     ) -> None:
         self.path = _absolute(path)
         self.rotate_max_bytes = max(0, int(rotate_max_bytes))
         self.index_path = _absolute(index_path or (self.path + ".index.sqlite3"))
         self.lock_path = self.path + ".lock"
+        self.payload_lookback_days = max(0.0, float(payload_lookback_days))
         if self.index_path in {self.path, self.lock_path}:
             raise ValueError("journal, lock, and index paths must differ")
         self._thread_lock = threading.RLock()
@@ -192,11 +207,72 @@ class AppendOnlyMarketJournal:
                 captured_at_utc TEXT,
                 payload_json TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS index_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             CREATE INDEX IF NOT EXISTS idx_market_fixture_time
                 ON records (fixture_id, record_type, captured_at_epoch DESC);
             """
         )
         return connection
+
+    def _payload_cutoff_epoch(self, *, now: Optional[datetime] = None) -> Optional[float]:
+        days = float(self.payload_lookback_days)
+        if days <= 0.0:
+            return None
+        clock = now or datetime.now(timezone.utc)
+        if clock.tzinfo is None or clock.utcoffset() is None:
+            raise ValueError("now must be timezone-aware")
+        return (clock - timedelta(days=days)).timestamp()
+
+    @staticmethod
+    def _meta_value(connection: sqlite3.Connection, key: str) -> Optional[str]:
+        row = connection.execute(
+            "SELECT value FROM index_meta WHERE key = ? LIMIT 1",
+            (key,),
+        ).fetchone()
+        if row is None:
+            return None
+        return str(row["value"])
+
+    @staticmethod
+    def _set_meta(connection: sqlite3.Connection, key: str, value: str) -> None:
+        connection.execute(
+            """
+            INSERT INTO index_meta(key, value) VALUES(?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (key, value),
+        )
+
+    def _index_needs_rebuild(self, connection: sqlite3.Connection) -> bool:
+        version = self._meta_value(connection, "schema_version")
+        if version != str(INDEX_SCHEMA_VERSION):
+            return True
+        lookback = self._meta_value(connection, "payload_lookback_days")
+        if lookback is None:
+            return True
+        try:
+            stored = float(lookback)
+        except (TypeError, ValueError):
+            return True
+        return abs(stored - float(self.payload_lookback_days)) > 1e-9
+
+    def _payload_for_index(
+        self,
+        record: Mapping[str, Any],
+        serialized: str,
+        *,
+        cutoff_epoch: Optional[float],
+    ) -> str:
+        if cutoff_epoch is None:
+            return serialized
+        captured = _timestamp_epoch(record.get("captured_at_utc"))
+        if captured is None or captured < cutoff_epoch:
+            # Keep the row for dedupe; omit bulky JSON that quote lookup never needs.
+            return ""
+        return serialized
 
     @staticmethod
     def _signature(path: str) -> tuple[int, int]:
@@ -220,12 +296,13 @@ class AppendOnlyMarketJournal:
             )
         }
 
-    @staticmethod
     def _index_record(
+        self,
         connection: sqlite3.Connection,
         record: Mapping[str, Any],
         *,
         payload_json: Optional[str] = None,
+        cutoff_epoch: Optional[float] = None,
     ) -> None:
         record_key = str(record.get("record_key") or "").strip()
         if not record_key:
@@ -235,6 +312,11 @@ class AppendOnlyMarketJournal:
             allow_nan=False,
             ensure_ascii=False,
             separators=(",", ":"),
+        )
+        stored_payload = self._payload_for_index(
+            record,
+            serialized,
+            cutoff_epoch=cutoff_epoch,
         )
         connection.execute(
             """
@@ -249,7 +331,7 @@ class AppendOnlyMarketJournal:
                 str(record.get("fixture_id") or ""),
                 _timestamp_epoch(record.get("captured_at_utc")),
                 str(record.get("captured_at_utc") or ""),
-                serialized,
+                stored_payload,
             ),
         )
 
@@ -267,15 +349,80 @@ class AppendOnlyMarketJournal:
             ],
         )
 
+    def _write_index_meta(self, connection: sqlite3.Connection) -> None:
+        self._set_meta(connection, "schema_version", str(INDEX_SCHEMA_VERSION))
+        self._set_meta(
+            connection,
+            "payload_lookback_days",
+            f"{float(self.payload_lookback_days):.6f}",
+        )
+
+    def _rebuild_index_locked(self, connection: sqlite3.Connection) -> dict[str, Any]:
+        signatures = self._file_signatures()
+        cutoff = self._payload_cutoff_epoch()
+        connection.execute("DELETE FROM records")
+        indexed = 0
+        with_payload = 0
+        for record in iter_market_records(self.path):
+            record_key = str(record.get("record_key") or "").strip()
+            if not record_key:
+                continue
+            serialized = json.dumps(
+                dict(record),
+                allow_nan=False,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            stored = self._payload_for_index(
+                record, serialized, cutoff_epoch=cutoff
+            )
+            # Pass the already-compacted payload string (may be empty).
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO records
+                    (record_key, record_type, fixture_id, captured_at_epoch,
+                     captured_at_utc, payload_json)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record_key,
+                    str(record.get("record_type") or ""),
+                    str(record.get("fixture_id") or ""),
+                    _timestamp_epoch(record.get("captured_at_utc")),
+                    str(record.get("captured_at_utc") or ""),
+                    stored,
+                ),
+            )
+            indexed += 1
+            if stored:
+                with_payload += 1
+        self._replace_signatures(connection, signatures)
+        self._write_index_meta(connection)
+        connection.commit()
+        try:
+            # Reclaim pages after dropping historical payloads.
+            connection.execute("VACUUM")
+        except sqlite3.Error:
+            logger.warning(
+                "[MARKET_BENCHMARK_INDEX_COMPACT] vacuum_failed path=%s",
+                self.index_path,
+                exc_info=True,
+            )
+        return {
+            "indexed_records": indexed,
+            "payload_records": with_payload,
+            "payload_lookback_days": float(self.payload_lookback_days),
+            "payload_cutoff_epoch": cutoff,
+        }
+
     def _synchronize_index(self, connection: sqlite3.Connection) -> None:
+        # Only rebuild when journal file signatures drift.  Payload lookback /
+        # schema compaction is intentional and runs via compact_index() from
+        # maintenance so a deploy cannot stall live appends on a multi-GiB rewrite.
         signatures = self._file_signatures()
         if signatures == self._indexed_signatures(connection):
             return
-        connection.execute("DELETE FROM records")
-        for record in iter_market_records(self.path):
-            self._index_record(connection, record)
-        self._replace_signatures(connection, signatures)
-        connection.commit()
+        self._rebuild_index_locked(connection)
 
     def _archive_path(self) -> str:
         parent = os.path.dirname(self.path) or os.curdir
@@ -399,6 +546,7 @@ class AppendOnlyMarketJournal:
                         connection,
                         payload,
                         payload_json=serialized,
+                        cutoff_epoch=self._payload_cutoff_epoch(),
                     )
                     results[index] = True
                 self._replace_signatures(connection, self._file_signatures())
@@ -441,6 +589,7 @@ class AppendOnlyMarketJournal:
                       AND captured_at_epoch IS NOT NULL
                       AND captured_at_epoch <= ?
                       AND captured_at_epoch >= ?
+                      AND length(payload_json) > 0
                     ORDER BY captured_at_epoch DESC, record_key DESC
                     LIMIT 1
                     """,
@@ -456,6 +605,55 @@ class AppendOnlyMarketJournal:
             return None
         return payload if isinstance(payload, dict) else None
 
+    def index_size_bytes(self) -> int:
+        try:
+            return int(os.path.getsize(self.index_path))
+        except OSError:
+            return 0
+
+    def compact_index(self, *, force: bool = False) -> dict[str, Any]:
+        """Rebuild the derived sidecar under lock; never touches JSONL/archives."""
+
+        before = self.index_size_bytes()
+        with self._exclusive():
+            connection = self._connect()
+            try:
+                if not force and not self._index_needs_rebuild(connection):
+                    signatures = self._file_signatures()
+                    if signatures == self._indexed_signatures(connection):
+                        return {
+                            "action": "skipped",
+                            "reason": "already_compact",
+                            "size_before_bytes": before,
+                            "size_after_bytes": before,
+                            "payload_lookback_days": float(
+                                self.payload_lookback_days
+                            ),
+                        }
+                stats = self._rebuild_index_locked(connection)
+            finally:
+                connection.close()
+        after = self.index_size_bytes()
+        result = {
+            "action": "rebuilt",
+            "size_before_bytes": before,
+            "size_after_bytes": after,
+            "bytes_reclaimed": max(0, before - after),
+            **stats,
+        }
+        logger.info(
+            "[MARKET_BENCHMARK_INDEX_COMPACT] path=%s before=%s after=%s "
+            "reclaimed=%s indexed=%s payloads=%s lookback_days=%s",
+            self.index_path,
+            before,
+            after,
+            result["bytes_reclaimed"],
+            stats.get("indexed_records"),
+            stats.get("payload_records"),
+            self.payload_lookback_days,
+        )
+        return result
+
     def memory_stats(self) -> dict[str, Any]:
         """Expose that dedupe keys live on disk, plus current index size."""
 
@@ -466,10 +664,17 @@ class AppendOnlyMarketJournal:
                 count = int(
                     connection.execute("SELECT COUNT(*) FROM records").fetchone()[0]
                 )
+                payload_count = int(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM records WHERE length(payload_json) > 0"
+                    ).fetchone()[0]
+                )
             finally:
                 connection.close()
         return {
             "dedupe_backend": "sqlite",
             "indexed_records": count,
+            "payload_records": payload_count,
+            "payload_lookback_days": float(self.payload_lookback_days),
             "in_memory_record_keys": 0,
         }

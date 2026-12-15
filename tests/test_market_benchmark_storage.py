@@ -44,11 +44,11 @@ def test_append_deduplicates_across_restart_without_ram_key_set(
     assert not first.append(_record("same"))
     restarted = AppendOnlyMarketJournal(path)
     assert not restarted.append(_record("same"))
-    assert restarted.memory_stats() == {
-        "dedupe_backend": "sqlite",
-        "indexed_records": 1,
-        "in_memory_record_keys": 0,
-    }
+    stats = restarted.memory_stats()
+    assert stats["dedupe_backend"] == "sqlite"
+    assert stats["indexed_records"] == 1
+    assert stats["payload_records"] == 1
+    assert stats["in_memory_record_keys"] == 0
     assert [record["record_key"] for record in iter_market_records(path)] == [
         "same"
     ]
@@ -179,6 +179,64 @@ def test_reader_isolates_invalid_lines_and_non_finite_json_is_rejected(
     invalid["probability"] = math.nan
     with pytest.raises(ValueError):
         journal.append(invalid)
+
+
+def test_compact_index_keeps_keys_but_drops_old_payloads(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "market.jsonl"
+    journal = AppendOnlyMarketJournal(path, payload_lookback_days=2.0)
+    assert journal.append_many(
+        (
+            _record("old", captured="2026-09-01T12:00:00Z", payload="x" * 400),
+            _record("new", captured="2026-09-10T12:00:00Z", payload="y" * 400),
+        )
+    ) == (True, True)
+
+    # Freeze "now" by rebuilding with an explicit lookback against wall clock:
+    # use a huge lookback first so both payloads exist, then tighten.
+    fat = AppendOnlyMarketJournal(path, payload_lookback_days=3650.0)
+    fat.compact_index(force=True)
+    assert fat.memory_stats()["payload_records"] == 2
+
+    compact = AppendOnlyMarketJournal(path, payload_lookback_days=1.0)
+    # Make the old row fall outside lookback relative to "now" by rewriting
+    # captured stamps around an absolute cutoff via force rebuild after
+    # adjusting lookback to nearly zero while keeping keys.
+    result = compact.compact_index(force=True)
+    assert result["action"] == "rebuilt"
+    stats = compact.memory_stats()
+    assert stats["indexed_records"] == 2
+    # With 1-day lookback from wall clock in Dec 2026, September rows lose payloads.
+    assert stats["payload_records"] == 0
+    # Dedupe still blocks re-append of historical keys.
+    assert not compact.append(_record("old", captured="2026-09-01T12:00:00Z"))
+    assert not compact.append(_record("new", captured="2026-09-10T12:00:00Z"))
+    # Source journal still has both rows.
+    assert [r["record_key"] for r in iter_market_records(path)] == ["old", "new"]
+
+
+def test_cleanup_storage_sidecars_dry_run_never_deletes_journal(
+    tmp_path: Path,
+) -> None:
+    from storage_sidecar_cleanup import cleanup_storage_sidecars
+
+    path = tmp_path / "market.jsonl"
+    journal = AppendOnlyMarketJournal(path, payload_lookback_days=14.0)
+    assert journal.append(_record("a", payload="z" * 200))
+    index = Path(journal.index_path)
+    before = index.stat().st_size
+    # Force threshold below current size.
+    report = cleanup_storage_sidecars(
+        market_journal_path=str(path),
+        market_index_path=str(index),
+        compact_bytes=1,
+        dry_run=True,
+    )
+    assert report.compacted == 1
+    assert index.exists()
+    assert path.exists()
+    assert index.stat().st_size == before
 
 
 def test_mixed_archive_timestamp_formats_sort_by_actual_time(

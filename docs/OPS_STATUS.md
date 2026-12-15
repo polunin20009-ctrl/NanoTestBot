@@ -10,6 +10,7 @@ Read-only сводка по живым контурам бота и по «то�
 - факторы / reputation / 2H-статы / ROI-леджер
 - журналы: observations, decision snapshots, market benchmark, shadow candidates
 - хранилище: multi-GiB SQLite-индексы, сумма research DB, архивы `.jsonl.gz`
+  (журналы/архивы не удаляются; maint может безопасно сжать derived market index)
 - ресурсы: диск, `/tmp`, память, systemd
 
 Не меняет Telegram, не пишет в research SQLite и не промоутит модели. Только
