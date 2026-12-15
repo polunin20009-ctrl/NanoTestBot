@@ -304,9 +304,9 @@ def test_precision_worker_has_deep_budget_cadence_and_never_production(
         "WIDE_RESEARCH_PRECISION_MAX_DB_BYTES": 99999999,
         "WIDE_RESEARCH_PRECISION_BEAM_WIDTH": 64,
         "WIDE_RESEARCH_PRECISION_MAX_CONJUNCTION_SIZE": 8,
-        "WIDE_RESEARCH_PRECISION_EVALUATION_BUDGET": 50000,
+        "WIDE_RESEARCH_PRECISION_EVALUATION_BUDGET": 51000,
         "WIDE_RESEARCH_PRECISION_DEPTH_BUDGETS": (
-            500,
+            1000,
             7500,
             8000,
             8000,
@@ -338,12 +338,12 @@ def test_precision_worker_has_deep_budget_cadence_and_never_production(
     assert command[command.index("--selection-mode") + 1] == "precision_first"
     assert command[command.index("--min-conjunction-size") + 1] == "2"
     assert command[command.index("--max-conjunction-size") + 1] == "8"
-    assert command[command.index("--evaluation-budget") + 1] == "50000"
+    assert command[command.index("--evaluation-budget") + 1] == "51000"
     assert command[command.index("--beam-width") + 1] == "64"
     assert command[command.index("--max-shadow-rules") + 1] == "40"
     assert command[command.index("--top-n") + 1] == "20"
     assert command[command.index("--depth-evaluation-budgets") + 1] == (
-        "500,7500,8000,8000,7000,6500,6500,6000"
+        "1000,7500,8000,8000,7000,6500,6500,6000"
     )
     assert command[command.index("--portfolio-beam-width") + 1] == "64"
     assert command[command.index("--min-signals-per-week") + 1] == "10.0"
