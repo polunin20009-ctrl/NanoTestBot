@@ -20,10 +20,36 @@ OPS_STATUS_SCHEMA_VERSION = "ops_status_v1"
 
 _STATUS_RANK = {"ok": 0, "watch": 1, "fix": 2, "skipped": 0}
 _STATUS_LABEL = {
-    "ok": "OK",
-    "watch": "WATCH",
-    "fix": "FIX",
-    "skipped": "SKIP",
+    "ok": "ОК",
+    "watch": "СМОТРЕТЬ",
+    "fix": "ЧИНИТЬ",
+    "skipped": "ПРОПУСК",
+}
+_GROUP_LABEL = {
+    "runtime": "работа бота",
+    "publication": "публикация",
+    "research": "исследование",
+    "shadow_ml": "теневой ML",
+    "factors": "факторы",
+    "resources": "ресурсы",
+}
+_ARTIFACT_STATUS_RU = {
+    "offline_ready": "готова к тени",
+    "collecting": "ещё копит данные",
+    "candidate": "кандидат",
+}
+_DROUGHT_REASON_RU = {
+    "volume_ok": "объём сигналов в норме",
+    "volume_low": "мало сигналов",
+    "lcb_drop": "просадка LCB",
+    "disabled": "облегчение выключено",
+}
+_READINESS_REASON_RU = {
+    "offline_min_span_days": "мало дней истории для полной готовности",
+    "offline_min_fixtures": "мало матчей для полной готовности",
+    "offline_min_rows": "мало строк для полной готовности",
+    "offline_min_class_fixtures": "мало матчей по классам",
+    "offline_min_split_fixtures": "мало матчей в holdout/calibration",
 }
 
 
@@ -89,6 +115,14 @@ def _row(
     }
 
 
+def _fmt_hours(seconds: float) -> str:
+    hours = int(seconds // 3600)
+    if hours <= 0:
+        minutes = max(1, int(seconds // 60))
+        return f"{minutes} мин"
+    return f"{hours} ч"
+
+
 def _file_age_row(
     *,
     row_id: str,
@@ -116,10 +150,10 @@ def _file_age_row(
     summary = present_ok_summary
     if age >= stale_fix_seconds:
         status = "fix"
-        summary = f"слишком старый ({int(age // 3600)}ч)"
+        summary = f"слишком старый ({_fmt_hours(age)})"
     elif age >= stale_watch_seconds:
         status = "watch"
-        summary = f"давно не обновлялся ({int(age // 3600)}ч)"
+        summary = f"давно не обновлялся ({_fmt_hours(age)})"
     return _row(
         row_id=row_id,
         group=group,
@@ -145,9 +179,9 @@ def _champion_rows(
             _row(
                 row_id="champion.active",
                 group="publication",
-                title="Чемпион / publication",
+                title="Чемпион публикации",
                 status="fix",
-                summary="нет отчёта automatic_publication_champion.json",
+                summary="нет отчёта чемпиона — нечем проверить правило",
                 source=str(path),
             )
         ]
@@ -162,20 +196,25 @@ def _champion_rows(
     generated_age = _age_seconds(now, payload.get("generated_at_utc"))
 
     if suspended:
+        reason = payload.get("suspension_reason") or "причина не указана"
         status = "fix"
-        summary = f"publication suspended: {payload.get('suspension_reason') or 'unknown'}"
+        summary = f"публикация остановлена ({reason})"
     elif degraded:
         status = "watch"
-        summary = "активный чемпион degraded"
+        summary = "активный чемпион в деградации"
     elif recommended and recommended != active_rule:
         status = "watch"
-        summary = f"рекомендована смена → {str(recommended)[-24:]}"
+        summary = f"селектор предлагает сменить правило (…{str(recommended)[-20:]})"
     elif switched:
+        reason = payload.get("switch_reason") or "причина не указана"
         status = "watch"
-        summary = f"только что переключились: {payload.get('switch_reason')}"
+        summary = f"только что сменили чемпиона ({reason})"
     else:
         status = "ok"
-        summary = "чемпион стабилен, смены не планируется"
+        if isinstance(tenure, (int, float)):
+            summary = f"чемпион стабилен уже {float(tenure):.1f} дн., смены не планируется"
+        else:
+            summary = "чемпион стабилен, смены не планируется"
 
     metrics: Dict[str, Any] = {
         "active_rule_id": active_rule,
@@ -200,17 +239,17 @@ def _champion_rows(
         )
         if isinstance(m.get("hit_rate"), (int, float)) and m["hit_rate"] < 0.75:
             status = "watch" if status == "ok" else status
-            summary = f"hit_rate низкий: {m['hit_rate']:.1%}"
+            summary = f"низкая точность чемпиона: {m['hit_rate']:.1%}"
 
     if generated_age is not None and generated_age > 6 * 3600 and status == "ok":
         status = "watch"
-        summary = f"отчёт чемпиона устарел ({int(generated_age // 3600)}ч)"
+        summary = f"отчёт чемпиона устарел ({_fmt_hours(generated_age)})"
 
     rows.append(
         _row(
             row_id="champion.active",
             group="publication",
-            title="Чемпион / publication",
+            title="Чемпион публикации",
             status=status,
             summary=summary,
             metrics=metrics,
@@ -232,20 +271,25 @@ def _champion_rows(
         if isinstance(drought, dict):
             drought_reason = drought.get("reason")
             drought_applied = bool(drought.get("applied"))
+        drought_ru = _DROUGHT_REASON_RU.get(
+            str(drought_reason or ""), str(drought_reason or "нет данных")
+        )
         if drought_applied:
             d_status = "watch"
-            d_summary = f"drought relief ON ({drought_reason}), floor={floor}"
+            d_summary = (
+                f"включён режим засухи ({drought_ru}), порог публикации {floor}"
+            )
         elif drought_reason in {None, "volume_ok"}:
             d_status = "ok"
-            d_summary = f"floor={floor}, drought={drought_reason or 'n/a'}"
+            d_summary = f"порог публикации {floor}, {drought_ru}"
         else:
             d_status = "watch"
-            d_summary = f"floor={floor}, drought={drought_reason}"
+            d_summary = f"порог публикации {floor}, засуха: {drought_ru}"
         rows.append(
             _row(
                 row_id="champion.lcb_drought",
                 group="publication",
-                title="LCB пол / drought v2",
+                title="Порог вероятности и засуха",
                 status=d_status,
                 summary=d_summary,
                 metrics={
@@ -272,13 +316,105 @@ def _champion_rows(
             _row(
                 row_id="champion.lcb_drought",
                 group="publication",
-                title="LCB пол / drought v2",
+                title="Порог вероятности и засуха",
                 status="watch",
-                summary="калибровка порога отсутствует",
+                summary="нет калибровки порога публикации",
                 source=str(path),
             )
         )
     return rows
+
+
+def _research_check_summary(
+    check_id: str,
+    *,
+    level: str,
+    metrics: Mapping[str, Any],
+) -> str:
+    """Human Russian summary for known research-health check ids."""
+
+    failures = metrics.get("failures")
+    not_admitted = metrics.get("not_admitted")
+    occupied = metrics.get("occupied")
+    capacity = metrics.get("capacity")
+    age = metrics.get("age_seconds")
+    free_bytes = metrics.get("free_bytes")
+
+    if check_id.startswith("discovery."):
+        name = {
+            "discovery.precision_shadow": "точного",
+            "discovery.rare_precision_shadow": "редко-точного",
+            "discovery.exact_four_shadow": "4-факторного",
+            "discovery.primary": "основного",
+        }.get(check_id, "исследовательского")
+        if level == "ok":
+            return f"поиск {name} правил идёт по расписанию"
+        if level == "critical":
+            if isinstance(failures, (int, float)) and failures:
+                return f"поиск {name} правил несколько раз подряд падает ({int(failures)})"
+            return f"поиск {name} правил в критическом состоянии"
+        if level == "warning":
+            return f"поиск {name} правил стоит проверить"
+        return f"поиск {name} правил временно не оценивается"
+
+    if check_id.startswith("pools."):
+        name = {
+            "pools.precision_shadow": "точных",
+            "pools.rare_precision_shadow": "редко-точных",
+            "pools.exact_four_shadow": "4-факторных",
+            "pools.primary": "основных",
+        }.get(check_id, "теневых")
+        occ = (
+            f"{occupied}/{capacity}"
+            if occupied is not None and capacity is not None
+            else "н/д"
+        )
+        if level == "ok":
+            return f"пул {name} правил в порядке ({occ})"
+        if isinstance(not_admitted, (int, float)) and int(not_admitted) > 0:
+            return (
+                f"пул {name} правил не принял {int(not_admitted)} кандидатов "
+                f"(занято {occ})"
+            )
+        if level == "critical":
+            return f"пул {name} правил переполнен или сломан ({occ})"
+        return f"пул {name} правил требует внимания ({occ})"
+
+    if check_id == "observations.flow":
+        if level == "skipped":
+            return "сейчас нет матчей, за которыми нужно следить — это не авария"
+        if level == "ok":
+            return "поток наблюдений идёт"
+        if isinstance(age, (int, float)):
+            return f"поток наблюдений затих уже {_fmt_hours(float(age))}"
+        return "поток наблюдений требует внимания"
+
+    if check_id == "outcomes.reconciliation":
+        if level == "ok":
+            return "исходы матчей закрываются вовремя"
+        return "есть матчи, у которых слишком долго нет исхода"
+
+    if check_id == "disk.space":
+        if isinstance(free_bytes, (int, float)):
+            free_gib = int(float(free_bytes) // (1024**3))
+            if level == "ok":
+                return f"места на диске хватает (~{free_gib} ГиБ свободно)"
+            return f"мало места на диске (~{free_gib} ГиБ свободно)"
+        return "проверка диска без цифр"
+
+    if check_id == "runtime.live_feed":
+        if level == "ok":
+            if isinstance(age, (int, float)):
+                return f"живой фид матчей отвечает (задержка ~{int(age)} с)"
+            return "живой фид матчей отвечает"
+        return "живой фид матчей молчит или запаздывает"
+
+    return {
+        "ok": "всё в порядке",
+        "warning": "стоит обратить внимание",
+        "critical": "нужна починка",
+        "skipped": "сейчас не оценивается",
+    }.get(level, "состояние неизвестно")
 
 
 def _research_health_rows(root: Path, now: datetime) -> List[Dict[str, Any]]:
@@ -289,9 +425,9 @@ def _research_health_rows(root: Path, now: datetime) -> List[Dict[str, Any]]:
             _row(
                 row_id="research.health",
                 group="research",
-                title="Research health",
+                title="Здоровье исследований",
                 status="fix",
-                summary="нет stats/research_health.json",
+                summary="нет сводного отчёта по исследованиям",
                 source=str(path),
             )
         ]
@@ -305,13 +441,29 @@ def _research_health_rows(root: Path, now: datetime) -> List[Dict[str, Any]]:
         "critical": "fix",
         "skipped": "skipped",
     }.get(overall, "watch")
+    critical_n = int(counts.get("critical") or 0)
+    warning_n = int(counts.get("warning") or 0)
+    if overall_status == "ok":
+        overall_summary = "все проверки исследований в норме"
+    elif overall_status == "fix":
+        overall_summary = (
+            f"есть критичные проблемы исследований "
+            f"(критичных: {critical_n}, предупреждений: {warning_n})"
+        )
+    elif overall_status == "watch":
+        overall_summary = (
+            f"есть предупреждения по исследованиям "
+            f"(критичных: {critical_n}, предупреждений: {warning_n})"
+        )
+    else:
+        overall_summary = "сводка исследований сейчас не оценивается"
     rows.append(
         _row(
             row_id="research.health",
             group="research",
-            title="Research health (сводка)",
+            title="Здоровье исследований",
             status=overall_status,
-            summary=f"overall={overall}, critical={counts.get('critical', 0)}, warning={counts.get('warning', 0)}",
+            summary=overall_summary,
             metrics={
                 "overall": overall,
                 "counts": counts,
@@ -323,17 +475,17 @@ def _research_health_rows(root: Path, now: datetime) -> List[Dict[str, Any]]:
     )
 
     interesting = {
-        "discovery.precision_shadow": "Discovery precision",
-        "discovery.rare_precision_shadow": "Discovery rare-precision",
-        "discovery.exact_four_shadow": "Discovery 4-factor",
-        "discovery.primary": "Discovery primary",
-        "pools.precision_shadow": "Пул precision",
-        "pools.rare_precision_shadow": "Пул rare-precision",
-        "pools.exact_four_shadow": "Пул 4-factor",
-        "observations.flow": "Поток observations",
-        "outcomes.reconciliation": "Исходы / reconcile",
-        "disk.space": "Диск (research view)",
-        "runtime.live_feed": "Live feed",
+        "discovery.precision_shadow": "Поиск точных комбинаций",
+        "discovery.rare_precision_shadow": "Поиск редко-точных комбинаций",
+        "discovery.exact_four_shadow": "Поиск 4-факторных комбинаций",
+        "discovery.primary": "Основной поиск правил",
+        "pools.precision_shadow": "Пул точных комбинаций",
+        "pools.rare_precision_shadow": "Пул редко-точных комбинаций",
+        "pools.exact_four_shadow": "Пул 4-факторных комбинаций",
+        "observations.flow": "Поток наблюдений",
+        "outcomes.reconciliation": "Закрытие исходов",
+        "disk.space": "Место на диске (исследования)",
+        "runtime.live_feed": "Живой фид матчей",
     }
     checks = payload.get("checks") or []
     if isinstance(checks, list):
@@ -353,14 +505,19 @@ def _research_health_rows(root: Path, now: datetime) -> List[Dict[str, Any]]:
                 "critical": "fix",
                 "skipped": "skipped",
             }.get(level, "watch")
+            metrics = (
+                item.get("metrics") if isinstance(item.get("metrics"), dict) else {}
+            )
             rows.append(
                 _row(
                     row_id=f"research.{check_id}",
                     group="research",
                     title=title,
                     status=status,
-                    summary=str(item.get("message") or level),
-                    metrics=item.get("metrics") if isinstance(item.get("metrics"), dict) else {},
+                    summary=_research_check_summary(
+                        check_id, level=level, metrics=metrics
+                    ),
+                    metrics=metrics,
                     source=str(path),
                 )
             )
@@ -382,21 +539,21 @@ def _shadow_ml_rows(root: Path, now: datetime) -> List[Dict[str, Any]]:
     specs = (
         (
             "shadow_ml.static",
-            "Shadow ML static",
+            "Теневая ML (обычная)",
             root / "stats" / "shadow_ml_model.json",
             root / "data" / "shadow_ml_predictions.jsonl",
             False,
         ),
         (
             "shadow_ml.rolling",
-            "Shadow ML rolling",
+            "Теневая ML (скользящая)",
             root / "stats" / "shadow_ml_rolling_model.json",
             root / "data" / "shadow_ml_rolling_predictions.jsonl",
             False,
         ),
         (
             "shadow_ml.nn",
-            "Shadow NN",
+            "Теневая нейросеть",
             root / "stats" / "shadow_ml_nn_model.json",
             root / "data" / "shadow_ml_nn_predictions.jsonl",
             True,
@@ -412,7 +569,7 @@ def _shadow_ml_rows(root: Path, now: datetime) -> List[Dict[str, Any]]:
                     group="shadow_ml",
                     title=title,
                     status="fix" if not nn_like else "watch",
-                    summary="модель отсутствует",
+                    summary="модель ещё не обучена / файл отсутствует",
                     metrics={"model_path": str(model_path)},
                     source=str(model_path),
                 )
@@ -420,10 +577,12 @@ def _shadow_ml_rows(root: Path, now: datetime) -> List[Dict[str, Any]]:
             continue
         status = _shadow_ml_target_status(artifact)
         production = bool(artifact.get("production_applied"))
-        summary = f"status={artifact.get('status')}, production_applied={production}"
+        artifact_status = str(artifact.get("status") or "")
+        status_ru = _ARTIFACT_STATUS_RU.get(artifact_status, artifact_status or "неизвестно")
+        summary = f"{status_ru}; в Telegram не вмешивается"
         if production:
             status = "fix"
-            summary = "production_applied=true (неожиданно для shadow)"
+            summary = "модель случайно помечена как боевая — так быть не должно"
         targets = artifact.get("targets") if isinstance(artifact.get("targets"), dict) else {}
         trained = sum(
             1
@@ -438,18 +597,23 @@ def _shadow_ml_rows(root: Path, now: datetime) -> List[Dict[str, Any]]:
                 text = str(reason)
                 if text and text not in reasons:
                     reasons.append(text)
+        reasons_ru = [
+            _READINESS_REASON_RU.get(reason, reason) for reason in reasons[:3]
+        ]
         pred_exists = pred_path.is_file()
         pred_age = (
             max(0.0, now.timestamp() - pred_path.stat().st_mtime) if pred_exists else None
         )
         if not pred_exists and status == "ok":
             status = "watch"
-            summary = "модель есть, журнала предсказаний ещё нет"
+            summary = "модель есть, но теневых прогнозов ещё не писала"
         elif not pred_exists and nn_like and status == "watch":
+            reason_text = "; ".join(reasons_ru) if reasons_ru else "причина не указана"
             summary = (
-                f"обучена (targets_trained={trained}), predictions пока нет; "
-                f"reasons={','.join(reasons[:3]) or 'n/a'}"
+                f"обучена ({trained} голов), прогнозов пока нет; {reason_text}"
             )
+        elif status == "watch" and reasons_ru:
+            summary = f"{status_ru}: {'; '.join(reasons_ru)}"
         rows.append(
             _row(
                 row_id=row_id,
@@ -483,9 +647,9 @@ def _reputation_rows(root: Path, now: datetime) -> List[Dict[str, Any]]:
             _row(
                 row_id="factors.reputation",
                 group="factors",
-                title="Signal reputation",
+                title="Репутация сигналов",
                 status="watch",
-                summary="модель reputation отсутствует",
+                summary="модели репутации сигналов нет",
                 source=str(path),
             )
         ]
@@ -498,18 +662,18 @@ def _reputation_rows(root: Path, now: datetime) -> List[Dict[str, Any]]:
     if age is None:
         age = max(0.0, now.timestamp() - path.stat().st_mtime)
     status = "ok"
-    summary = "reputation модель на месте"
+    summary = "модель репутации сигналов на месте"
     if age > 36 * 3600:
         status = "fix"
-        summary = f"reputation устарела ({int(age // 3600)}ч)"
+        summary = f"репутация сигналов устарела ({_fmt_hours(age)})"
     elif age > 12 * 3600:
         status = "watch"
-        summary = f"reputation давно не обновлялась ({int(age // 3600)}ч)"
+        summary = f"репутация сигналов давно не обновлялась ({_fmt_hours(age)})"
     return [
         _row(
             row_id="factors.reputation",
             group="factors",
-            title="Signal reputation",
+            title="Репутация сигналов",
             status=status,
             summary=summary,
             metrics={"age_seconds": None if age is None else round(age, 1)},
@@ -526,15 +690,17 @@ def _resource_rows(
     rows: List[Dict[str, Any]] = []
     usage = shutil.disk_usage(root)
     free_fraction = float(usage.free) / float(usage.total or 1)
+    free_gib = usage.free // (1024**3)
+    total_gib = usage.total // (1024**3)
     if usage.free < 512 * 1024 * 1024 or free_fraction < 0.05:
         status = "fix"
-        summary = f"мало места: free={usage.free // (1024**3)}GiB"
+        summary = f"критически мало места: свободно ~{free_gib} ГиБ"
     elif usage.free < 2 * 1024 * 1024 * 1024 or free_fraction < 0.10:
         status = "watch"
-        summary = f"место заканчивается: free={usage.free // (1024**3)}GiB"
+        summary = f"место заканчивается: свободно ~{free_gib} ГиБ"
     else:
         status = "ok"
-        summary = f"free={usage.free // (1024**3)}GiB / total={usage.total // (1024**3)}GiB"
+        summary = f"свободно ~{free_gib} ГиБ из {total_gib} ГиБ"
     rows.append(
         _row(
             row_id="resources.disk",
@@ -567,7 +733,7 @@ def _resource_rows(
             _row(
                 row_id="resources.tmp",
                 group="resources",
-                title="/tmp goalbot junk",
+                title="Временные файлы обучения",
                 status="watch",
                 summary="не удалось прочитать /tmp",
                 source=str(tmp),
@@ -578,9 +744,9 @@ def _resource_rows(
             _row(
                 row_id="resources.tmp",
                 group="resources",
-                title="/tmp goalbot junk",
+                title="Временные файлы обучения",
                 status="fix",
-                summary=f"много orphan snapshot/spool: {junk}",
+                summary=f"много брошенных временных папок обучения: {junk}",
                 metrics={"orphan_entries": junk},
                 source=str(tmp),
             )
@@ -590,9 +756,9 @@ def _resource_rows(
             _row(
                 row_id="resources.tmp",
                 group="resources",
-                title="/tmp goalbot junk",
+                title="Временные файлы обучения",
                 status="watch",
-                summary=f"есть orphan snapshot/spool: {junk}",
+                summary=f"есть брошенные временные папки обучения: {junk}",
                 metrics={"orphan_entries": junk},
                 source=str(tmp),
             )
@@ -602,9 +768,9 @@ def _resource_rows(
             _row(
                 row_id="resources.tmp",
                 group="resources",
-                title="/tmp goalbot junk",
+                title="Временные файлы обучения",
                 status="ok",
-                summary=f"orphan snapshot/spool={junk}",
+                summary=f"брошенных временных папок нет (сейчас {junk})",
                 metrics={"orphan_entries": junk},
                 source=str(tmp),
             )
@@ -615,16 +781,16 @@ def _resource_rows(
         available_mb = mem.get("available_mb")
         swap_used_mb = mem.get("swap_used_mb")
         status = "ok"
-        summary = f"available≈{available_mb}MiB"
+        summary = f"свободно около {available_mb} МиБ"
         if isinstance(available_mb, (int, float)) and available_mb < 512:
             status = "fix"
-            summary = f"мало RAM available≈{available_mb}MiB"
+            summary = f"очень мало свободной памяти: ~{available_mb} МиБ"
         elif isinstance(available_mb, (int, float)) and available_mb < 1536:
             status = "watch"
-            summary = f"RAM available≈{available_mb}MiB"
+            summary = f"свободной памяти маловато: ~{available_mb} МиБ"
         if isinstance(swap_used_mb, (int, float)) and swap_used_mb > 2048:
             status = "watch" if status == "ok" else status
-            summary += f", swap_used≈{swap_used_mb}MiB"
+            summary += f", своп занят ~{swap_used_mb} МиБ"
         rows.append(
             _row(
                 row_id="resources.memory",
@@ -642,7 +808,7 @@ def _resource_rows(
                 group="resources",
                 title="Память",
                 status="skipped",
-                summary="нет runtime memory snapshot",
+                summary="нет данных о памяти в этом запуске",
             )
         )
 
@@ -651,18 +817,18 @@ def _resource_rows(
         active = str(service.get("active") or "")
         if active == "active":
             status = "ok"
-            summary = "goalbot-test active"
+            summary = "сервис бота запущен"
         elif active:
             status = "fix"
-            summary = f"service={active}"
+            summary = f"сервис бота в состоянии «{active}»"
         else:
             status = "watch"
-            summary = "service state unknown"
+            summary = "состояние сервиса бота неизвестно"
         rows.append(
             _row(
                 row_id="runtime.service",
                 group="runtime",
-                title="Бот (systemd)",
+                title="Сервис бота",
                 status=status,
                 summary=summary,
                 metrics=dict(service),
@@ -673,9 +839,9 @@ def _resource_rows(
             _row(
                 row_id="runtime.service",
                 group="runtime",
-                title="Бот (systemd)",
+                title="Сервис бота",
                 status="skipped",
-                summary="нет runtime service snapshot",
+                summary="нет данных о сервисе в этом запуске",
             )
         )
     return rows
@@ -701,12 +867,12 @@ def evaluate_ops_status(
         _file_age_row(
             row_id="journals.observations",
             group="runtime",
-            title="Observation journal",
+            title="Журнал наблюдений",
             path=project / "data" / "observation_history.jsonl",
             now=current,
             stale_watch_seconds=6 * 3600,
             stale_fix_seconds=36 * 3600,
-            present_ok_summary="journal на месте",
+            present_ok_summary="журнал наблюдений на месте",
             missing_status="fix",
         )
     )
@@ -741,11 +907,17 @@ def render_ops_status_table(
         if isinstance(row, dict)
         and (include_skipped or row.get("status") != "skipped")
     ]
+    counts = report.get("counts") or {}
+    overall = str(report.get("overall") or "ok")
+    overall_ru = {
+        "ok": "всё в порядке",
+        "watch": "есть на что смотреть",
+        "fix": "есть что чинить",
+    }.get(overall, overall)
     lines = [
-        f"Ops status @ {report.get('generated_at_utc')} | overall=**{report.get('overall')}** "
-        f"(ok={ (report.get('counts') or {}).get('ok', 0) }, "
-        f"watch={(report.get('counts') or {}).get('watch', 0)}, "
-        f"fix={(report.get('counts') or {}).get('fix', 0)})",
+        f"Статус на {report.get('generated_at_utc')} — **{overall_ru}** "
+        f"(ок={counts.get('ok', 0)}, смотреть={counts.get('watch', 0)}, "
+        f"чинить={counts.get('fix', 0)})",
         "",
         "| Статус | Контур | Что | Коротко |",
         "|--------|--------|-----|---------|",
@@ -763,6 +935,7 @@ def render_ops_status_table(
         status = _STATUS_LABEL.get(str(row.get("status")), str(row.get("status")))
         title = str(row.get("title") or "").replace("|", "/")
         summary = str(row.get("summary") or "").replace("|", "/")
-        group = str(row.get("group") or "").replace("|", "/")
+        group_key = str(row.get("group") or "")
+        group = _GROUP_LABEL.get(group_key, group_key).replace("|", "/")
         lines.append(f"| {status} | {group} | {title} | {summary} |")
     return "\n".join(lines)

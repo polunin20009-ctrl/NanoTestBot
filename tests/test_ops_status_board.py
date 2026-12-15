@@ -29,10 +29,13 @@ def test_ops_status_marks_missing_champion_and_healthy_disk(tmp_path: Path) -> N
 
     by_id = {row["id"]: row for row in report["rows"]}
     assert by_id["champion.active"]["status"] == "fix"
+    assert by_id["champion.active"]["title"] == "Чемпион публикации"
     assert by_id["runtime.service"]["status"] == "ok"
     assert by_id["resources.memory"]["status"] == "ok"
     assert by_id["resources.disk"]["status"] in {"ok", "watch"}
-    assert "FIX" in render_ops_status_table(report)
+    table = render_ops_status_table(report)
+    assert "ЧИНИТЬ" in table
+    assert "Чемпион публикации" in table
 
 
 def test_ops_status_champion_and_nn_collecting(tmp_path: Path) -> None:
@@ -131,11 +134,22 @@ def test_ops_status_champion_and_nn_collecting(tmp_path: Path) -> None:
     by_id = {row["id"]: row for row in report["rows"]}
 
     assert by_id["champion.active"]["status"] == "ok"
+    assert "стабилен" in by_id["champion.active"]["summary"]
     assert by_id["champion.lcb_drought"]["status"] == "ok"
+    assert "порог публикации" in by_id["champion.lcb_drought"]["summary"]
     assert by_id["research.health"]["status"] == "fix"
+    assert "критичн" in by_id["research.health"]["summary"]
     assert by_id["research.discovery.precision_shadow"]["status"] == "fix"
+    assert "падает" in by_id["research.discovery.precision_shadow"]["summary"]
+    assert by_id["research.discovery.precision_shadow"]["title"] == (
+        "Поиск точных комбинаций"
+    )
     assert by_id["shadow_ml.nn"]["status"] == "watch"
+    assert "мало дней истории" in by_id["shadow_ml.nn"]["summary"]
     assert "offline_min_span_days" in str(
         by_id["shadow_ml.nn"]["metrics"].get("readiness_reasons")
     )
     assert report["overall"] == "fix"
+    table = render_ops_status_table(report)
+    assert "Discovery profile" not in table
+    assert "Поиск точных комбинаций" in table
