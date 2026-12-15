@@ -192,6 +192,10 @@ from outcome_revision import (
     outcome_schema_version as get_outcome_schema_version,
 )
 from tmp_junk_cleanup import cleanup_goalbot_tmp_junk, format_cleanup_log_line
+from storage_sidecar_cleanup import (
+    cleanup_storage_sidecars,
+    format_storage_cleanup_log_line,
+)
 
 try:
     import telegram_analysis_ui as signal_analysis_ui
@@ -847,6 +851,30 @@ MARKET_BENCHMARK_ROTATE_MAX_BYTES = max(
             str(50 * 1024 * 1024),
         )
     ),
+)
+# Derived index may keep all dedupe keys but only recent payloads.  JSONL and
+# gzip archives are never deleted by sidecar compaction.
+MARKET_BENCHMARK_INDEX_PAYLOAD_LOOKBACK_DAYS = max(
+    0.0,
+    float(
+        os.environ.get(
+            "MARKET_BENCHMARK_INDEX_PAYLOAD_LOOKBACK_DAYS",
+            "14",
+        )
+    ),
+)
+MARKET_BENCHMARK_INDEX_COMPACT_BYTES = max(
+    0,
+    int(
+        os.environ.get(
+            "MARKET_BENCHMARK_INDEX_COMPACT_BYTES",
+            str(4 * 1024 ** 3),
+        )
+    ),
+)
+STORAGE_SIDECAR_CLEANUP_INTERVAL_SECONDS = max(
+    300.0,
+    float(os.environ.get("STORAGE_SIDECAR_CLEANUP_INTERVAL_SECONDS", str(6 * 3600))),
 )
 MARKET_BENCHMARK_POLL_SECONDS = max(
     15.0, float(os.environ.get("MARKET_BENCHMARK_POLL_SECONDS", "60"))
@@ -5024,6 +5052,24 @@ def _tmp_junk_cleanup_safe(
         return False
 
 
+def _storage_sidecar_cleanup_safe(*, dry_run: bool = False, force: bool = False) -> bool:
+    """Compact oversized derived market indexes; never deletes journals/archives."""
+    try:
+        report = cleanup_storage_sidecars(
+            market_journal_path=MARKET_BENCHMARK_JOURNAL_FILE,
+            market_index_path=MARKET_BENCHMARK_INDEX_FILE,
+            compact_bytes=MARKET_BENCHMARK_INDEX_COMPACT_BYTES,
+            payload_lookback_days=MARKET_BENCHMARK_INDEX_PAYLOAD_LOOKBACK_DAYS,
+            force=bool(force),
+            dry_run=bool(dry_run),
+        )
+        logger.info(format_storage_cleanup_log_line(report))
+        return report.errors == 0
+    except Exception:
+        logger.exception("[STORAGE_SIDECAR_CLEANUP] failed")
+        return False
+
+
 def run_cleanup_with_time_limit(max_seconds: int = MAINTENANCE_MAX_RUNTIME_SECONDS, safe_mode: bool = False) -> bool:
     budget = max(10.0, float(max_seconds or MAINTENANCE_MAX_RUNTIME_SECONDS))
     cleanup_started_at = time.time()
@@ -5034,6 +5080,15 @@ def run_cleanup_with_time_limit(max_seconds: int = MAINTENANCE_MAX_RUNTIME_SECON
     _run_cleanup_step_with_timeout(
         "tmp junk cleanup",
         _tmp_junk_cleanup_safe,
+        timeout_seconds=min(MAINTENANCE_STEP_TIMEOUT_SECONDS, budget),
+        cleanup_started_at=cleanup_started_at,
+        total_budget_seconds=budget,
+    )
+    # Derived sidecar compaction never deletes JSONL/archives; it can take a
+    # while on multi-GiB indexes, so give it the remaining step budget.
+    _run_cleanup_step_with_timeout(
+        "storage sidecar cleanup",
+        _storage_sidecar_cleanup_safe,
         timeout_seconds=min(MAINTENANCE_STEP_TIMEOUT_SECONDS, budget),
         cleanup_started_at=cleanup_started_at,
         total_budget_seconds=budget,
@@ -5094,6 +5149,7 @@ def maintenance_daemon() -> None:
     logger.info("[MAINT] maintenance daemon started")
     next_pending_check_ts = 0.0
     next_tmp_junk_cleanup_ts = 0.0
+    next_storage_sidecar_cleanup_ts = 0.0
 
     try:
         maintenance_state = _get_maintenance_state()
@@ -5120,6 +5176,15 @@ def maintenance_daemon() -> None:
                     _tmp_junk_cleanup_safe()
                 except Exception:
                     logger.exception("[TMP_JUNK_CLEANUP] periodic sweep failed")
+
+            if now_ts >= next_storage_sidecar_cleanup_ts:
+                next_storage_sidecar_cleanup_ts = now_ts + float(
+                    STORAGE_SIDECAR_CLEANUP_INTERVAL_SECONDS
+                )
+                try:
+                    _storage_sidecar_cleanup_safe()
+                except Exception:
+                    logger.exception("[STORAGE_SIDECAR_CLEANUP] periodic sweep failed")
 
             maintenance_state = _get_maintenance_state()
             last_cleanup_date = maintenance_state.get("last_cleanup_date_msk")
@@ -17077,7 +17142,9 @@ _observation_history_lock = threading.RLock()
 _observation_history_keys: Optional[Set[str]] = None
 _observation_history_key_count = 0
 _observation_reconcile_index: Optional[Dict[str, Any]] = None
-_OBSERVATION_RECONCILE_INDEX_SCHEMA_VERSION = 2
+# v3: build only mirrors journals at/after SECOND_HALF_ALL_MATCHES_SINCE_UTC
+# when that cutoff is configured; older gzip archives stay on disk untouched.
+_OBSERVATION_RECONCILE_INDEX_SCHEMA_VERSION = 3
 _OBSERVATION_RECONCILE_REBUILD_RETRY_SECONDS = 300.0
 
 
@@ -18495,7 +18562,14 @@ def _build_observation_reconcile_index_locked(path: str) -> Dict[str, Any]:
         os.close(descriptor)
         source_signature_before = _observation_history_source_signature(path)
         connection = _create_observation_reconcile_connection(temporary_path)
-        for existing in iter_observation_history_records(path):
+        # When the operational second-half cutoff is set, the derived reconcile
+        # sidecar only needs rows at/after that stamp.  Older gzip archives stay
+        # on disk as the source of truth and are simply not mirrored again.
+        reconcile_min_created = _parse_iso_utc(SECOND_HALF_ALL_MATCHES_SINCE_UTC)
+        for existing in iter_observation_history_records(
+            path,
+            min_created_at_utc=reconcile_min_created,
+        ):
             dedupe_key = _observation_history_dedupe_key(existing)
             if dedupe_key:
                 connection.execute(
@@ -22265,6 +22339,7 @@ def _get_market_benchmark_journal() -> AppendOnlyMarketJournal:
         os.path.abspath(MARKET_BENCHMARK_JOURNAL_FILE),
         os.path.abspath(MARKET_BENCHMARK_INDEX_FILE),
         int(MARKET_BENCHMARK_ROTATE_MAX_BYTES),
+        float(MARKET_BENCHMARK_INDEX_PAYLOAD_LOOKBACK_DAYS),
     )
     with _market_benchmark_lock:
         if (
@@ -22276,6 +22351,7 @@ def _get_market_benchmark_journal() -> AppendOnlyMarketJournal:
                 MARKET_BENCHMARK_JOURNAL_FILE,
                 rotate_max_bytes=MARKET_BENCHMARK_ROTATE_MAX_BYTES,
                 index_path=MARKET_BENCHMARK_INDEX_FILE,
+                payload_lookback_days=MARKET_BENCHMARK_INDEX_PAYLOAD_LOOKBACK_DAYS,
             )
             _market_benchmark_journal_signature = signature
         return _market_benchmark_journal
