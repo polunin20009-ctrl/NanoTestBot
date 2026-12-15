@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, MutableMapping, Optional, Sequence
 
 
-OPS_STATUS_SCHEMA_VERSION = "ops_status_v1"
+OPS_STATUS_SCHEMA_VERSION = "ops_status_v2"
 
 _STATUS_RANK = {"ok": 0, "watch": 1, "fix": 2, "skipped": 0}
 _STATUS_LABEL = {
@@ -32,6 +32,8 @@ _GROUP_LABEL = {
     "shadow_ml": "теневой ML",
     "factors": "факторы",
     "resources": "ресурсы",
+    "storage": "хранилище",
+    "journals": "журналы",
 }
 _ARTIFACT_STATUS_RU = {
     "offline_ready": "готова к тени",
@@ -409,6 +411,23 @@ def _research_check_summary(
             return "живой фид матчей отвечает"
         return "живой фид матчей молчит или запаздывает"
 
+    if check_id == "outcomes.unresolved_evidence":
+        if level == "ok":
+            return "нет зависших наблюдений без исхода"
+        if isinstance(age, (int, float)):
+            return f"есть наблюдения без исхода уже {_fmt_hours(float(age))}"
+        return "есть наблюдения без исхода"
+
+    if check_id == "retries.durable":
+        if level == "ok":
+            return "очередь повторных задач пуста/здорова"
+        return "очередь повторных задач накоплена или зависла"
+
+    if check_id == "sources.reads":
+        if level == "ok":
+            return "базы и отчёты исследований читаются"
+        return "не удаётся прочитать базы/отчёты исследований"
+
     return {
         "ok": "всё в порядке",
         "warning": "стоит обратить внимание",
@@ -484,6 +503,9 @@ def _research_health_rows(root: Path, now: datetime) -> List[Dict[str, Any]]:
         "pools.exact_four_shadow": "Пул 4-факторных комбинаций",
         "observations.flow": "Поток наблюдений",
         "outcomes.reconciliation": "Закрытие исходов",
+        "outcomes.unresolved_evidence": "Наблюдения без исхода",
+        "retries.durable": "Очередь повторных задач",
+        "sources.reads": "Чтение баз исследований",
         "disk.space": "Место на диске (исследования)",
         "runtime.live_feed": "Живой фид матчей",
     }
@@ -508,15 +530,37 @@ def _research_health_rows(root: Path, now: datetime) -> List[Dict[str, Any]]:
             metrics = (
                 item.get("metrics") if isinstance(item.get("metrics"), dict) else {}
             )
+            summary = _research_check_summary(
+                check_id, level=level, metrics=metrics
+            )
+            # A discovery that stays "running" for hours is a thin spot even
+            # when research_health still labels it ok.
+            if check_id.startswith("discovery.") and metrics.get("running_since"):
+                runtime = _age_seconds(now, metrics.get("running_since"))
+                if isinstance(runtime, (int, float)):
+                    if runtime >= 4 * 3600:
+                        status = "fix"
+                        summary = (
+                            f"поиск завис в работе уже {_fmt_hours(runtime)}"
+                        )
+                    elif runtime >= 2.5 * 3600:
+                        status = "watch"
+                        summary = (
+                            f"поиск идёт уже {_fmt_hours(runtime)} "
+                            f"— близко к лимиту по времени"
+                        )
+                    elif level == "ok":
+                        summary = (
+                            f"поиск сейчас выполняется "
+                            f"({_fmt_hours(runtime)})"
+                        )
             rows.append(
                 _row(
                     row_id=f"research.{check_id}",
                     group="research",
                     title=title,
                     status=status,
-                    summary=_research_check_summary(
-                        check_id, level=level, metrics=metrics
-                    ),
+                    summary=summary,
                     metrics=metrics,
                     source=str(path),
                 )
@@ -847,6 +891,415 @@ def _resource_rows(
     return rows
 
 
+def _bytes_gib(num: float) -> str:
+    return f"{num / (1024 ** 3):.1f} ГиБ"
+
+
+def _path_size(path: Path) -> int:
+    try:
+        return int(path.stat().st_size) if path.is_file() else 0
+    except OSError:
+        return 0
+
+
+def _storage_rows(root: Path, now: datetime) -> List[Dict[str, Any]]:
+    """Growth traps that quietly eat the 8 GiB host / root disk over weeks."""
+
+    rows: List[Dict[str, Any]] = []
+    heavy = [
+        (
+            "storage.reconcile_index",
+            "Индекс сверки наблюдений",
+            root / "data" / "observation_history.jsonl.reconcile.sqlite3",
+            4 * 1024 ** 3,
+            8 * 1024 ** 3,
+        ),
+        (
+            "storage.market_benchmark_index",
+            "Индекс market benchmark",
+            root / "data" / "market_benchmark.jsonl.index.sqlite3",
+            4 * 1024 ** 3,
+            8 * 1024 ** 3,
+        ),
+    ]
+    for row_id, title, path, watch_bytes, fix_bytes in heavy:
+        size = _path_size(path)
+        if size <= 0:
+            rows.append(
+                _row(
+                    row_id=row_id,
+                    group="storage",
+                    title=title,
+                    status="ok",
+                    summary="файла пока нет или он пуст",
+                    metrics={"path": str(path), "size_bytes": size},
+                    source=str(path),
+                )
+            )
+            continue
+        if size >= fix_bytes:
+            status = "fix"
+            summary = f"раздулся до {_bytes_gib(size)} — пора чистить/ротировать"
+        elif size >= watch_bytes:
+            status = "watch"
+            summary = f"уже {_bytes_gib(size)} — следить за ростом"
+        else:
+            status = "ok"
+            summary = f"размер в норме ({_bytes_gib(size)})"
+        rows.append(
+            _row(
+                row_id=row_id,
+                group="storage",
+                title=title,
+                status=status,
+                summary=summary,
+                metrics={"path": str(path), "size_bytes": size},
+                source=str(path),
+            )
+        )
+
+    research_dbs = [
+        root / "data" / "wide_research.sqlite3",
+        root / "data" / "wide_research_4f.sqlite3",
+        root / "data" / "wide_research_precision.sqlite3",
+        root / "data" / "wide_research_rare_precision.sqlite3",
+        root / "data" / "wide_research_frozen_portfolios.sqlite3",
+        root / "data" / "automatic_publication_champion.sqlite3",
+    ]
+    db_total = sum(_path_size(path) for path in research_dbs)
+    if db_total >= 3 * 1024 ** 3:
+        status = "fix"
+        summary = f"базы исследований суммарно {_bytes_gib(db_total)}"
+    elif db_total >= 1.5 * 1024 ** 3:
+        status = "watch"
+        summary = f"базы исследований суммарно {_bytes_gib(db_total)}"
+    else:
+        status = "ok"
+        summary = f"базы исследований суммарно {_bytes_gib(db_total)}"
+    rows.append(
+        _row(
+            row_id="storage.research_dbs",
+            group="storage",
+            title="Базы исследований (сумма)",
+            status=status,
+            summary=summary,
+            metrics={
+                "size_bytes": db_total,
+                "files": [str(path) for path in research_dbs if path.is_file()],
+            },
+        )
+    )
+
+    archives = sorted(root.glob("data/observation_history.*.jsonl.gz"))
+    archive_bytes = sum(_path_size(path) for path in archives)
+    archive_count = len(archives)
+    if archive_count >= 250 or archive_bytes >= 2 * 1024 ** 3:
+        status = "fix"
+        summary = (
+            f"архивов журнала много: {archive_count} шт. "
+            f"({_bytes_gib(archive_bytes)})"
+        )
+    elif archive_count >= 120 or archive_bytes >= 800 * 1024 ** 2:
+        status = "watch"
+        summary = (
+            f"архивов журнала уже {archive_count} шт. "
+            f"({_bytes_gib(archive_bytes)})"
+        )
+    else:
+        status = "ok"
+        summary = (
+            f"архивов журнала {archive_count} шт. "
+            f"({_bytes_gib(archive_bytes)})"
+        )
+    rows.append(
+        _row(
+            row_id="storage.observation_archives",
+            group="storage",
+            title="Архивы журнала наблюдений",
+            status=status,
+            summary=summary,
+            metrics={
+                "archive_count": archive_count,
+                "size_bytes": archive_bytes,
+            },
+        )
+    )
+    return rows
+
+
+def _journal_rows(root: Path, now: datetime) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = [
+        _file_age_row(
+            row_id="journals.observations",
+            group="journals",
+            title="Журнал наблюдений",
+            path=root / "data" / "observation_history.jsonl",
+            now=now,
+            stale_watch_seconds=6 * 3600,
+            stale_fix_seconds=36 * 3600,
+            present_ok_summary="журнал наблюдений на месте",
+            missing_status="fix",
+        ),
+        _file_age_row(
+            row_id="journals.decision_snapshots",
+            group="journals",
+            title="Снимки решений",
+            path=root / "data" / "decision_snapshots.jsonl",
+            now=now,
+            stale_watch_seconds=12 * 3600,
+            stale_fix_seconds=72 * 3600,
+            present_ok_summary="снимки решений пишутся",
+            missing_status="watch",
+        ),
+        _file_age_row(
+            row_id="journals.market_benchmark",
+            group="journals",
+            title="Журнал market benchmark",
+            path=root / "data" / "market_benchmark.jsonl",
+            now=now,
+            stale_watch_seconds=12 * 3600,
+            stale_fix_seconds=72 * 3600,
+            present_ok_summary="market benchmark пишется",
+            missing_status="watch",
+        ),
+        _file_age_row(
+            row_id="journals.shadow_candidates",
+            group="journals",
+            title="Журнал shadow-кандидатов",
+            path=root / "data" / "shadow_candidates.jsonl",
+            now=now,
+            stale_watch_seconds=36 * 3600,
+            stale_fix_seconds=14 * 24 * 3600,
+            present_ok_summary="shadow-кандидаты пишутся",
+            missing_status="watch",
+        ),
+    ]
+    return rows
+
+
+def _prediction_freshness_rows(root: Path, now: datetime) -> List[Dict[str, Any]]:
+    specs = (
+        (
+            "shadow_ml.static_predictions",
+            "Прогнозы обычной теневой ML",
+            root / "data" / "shadow_ml_predictions.jsonl",
+            root / "stats" / "shadow_ml_model.json",
+        ),
+        (
+            "shadow_ml.rolling_predictions",
+            "Прогнозы скользящей теневой ML",
+            root / "data" / "shadow_ml_rolling_predictions.jsonl",
+            root / "stats" / "shadow_ml_rolling_model.json",
+        ),
+        (
+            "shadow_ml.nn_predictions",
+            "Прогнозы теневой нейросети",
+            root / "data" / "shadow_ml_nn_predictions.jsonl",
+            root / "stats" / "shadow_ml_nn_model.json",
+        ),
+    )
+    rows: List[Dict[str, Any]] = []
+    for row_id, title, pred_path, model_path in specs:
+        model = _read_json(model_path)
+        if model is None:
+            rows.append(
+                _row(
+                    row_id=row_id,
+                    group="shadow_ml",
+                    title=title,
+                    status="skipped",
+                    summary="модели ещё нет — прогнозы не ждем",
+                    source=str(model_path),
+                )
+            )
+            continue
+        if not pred_path.is_file():
+            status = "watch"
+            summary = "модель есть, журнала прогнозов ещё нет"
+            if str(model.get("status") or "") == "offline_ready":
+                status = "watch"
+                summary = "модель готова, но прогнозов ещё не писала"
+            rows.append(
+                _row(
+                    row_id=row_id,
+                    group="shadow_ml",
+                    title=title,
+                    status=status,
+                    summary=summary,
+                    source=str(pred_path),
+                )
+            )
+            continue
+        age = max(0.0, now.timestamp() - pred_path.stat().st_mtime)
+        if age >= 7 * 24 * 3600:
+            status = "fix"
+            summary = f"прогнозы не обновлялись {_fmt_hours(age)}"
+        elif age >= 48 * 3600:
+            status = "watch"
+            summary = f"прогнозы давно не обновлялись ({_fmt_hours(age)})"
+        else:
+            status = "ok"
+            summary = f"прогнозы свежие (обновлялись {_fmt_hours(age)} назад)"
+        rows.append(
+            _row(
+                row_id=row_id,
+                group="shadow_ml",
+                title=title,
+                status=status,
+                summary=summary,
+                metrics={
+                    "age_seconds": round(age, 1),
+                    "size_bytes": _path_size(pred_path),
+                },
+                source=str(pred_path),
+            )
+        )
+    return rows
+
+
+def _factor_aux_rows(root: Path, now: datetime) -> List[Dict[str, Any]]:
+    return [
+        _file_age_row(
+            row_id="factors.league_2h_stats",
+            group="factors",
+            title="Статистика лиг 2-го тайма",
+            path=root / "stats" / "league_2h_stats.json",
+            now=now,
+            stale_watch_seconds=36 * 3600,
+            stale_fix_seconds=7 * 24 * 3600,
+            present_ok_summary="статистика лиг 2-го тайма на месте",
+            missing_status="watch",
+        ),
+        _file_age_row(
+            row_id="factors.team_2h_stats",
+            group="factors",
+            title="Статистика команд 2-го тайма",
+            path=root / "stats" / "team_2h_stats.json",
+            now=now,
+            stale_watch_seconds=36 * 3600,
+            stale_fix_seconds=7 * 24 * 3600,
+            present_ok_summary="статистика команд 2-го тайма на месте",
+            missing_status="watch",
+        ),
+        _file_age_row(
+            row_id="factors.roi_ledger",
+            group="factors",
+            title="Леджер ROI сигналов",
+            path=root / "stats" / "signal_roi_ledger.json",
+            now=now,
+            stale_watch_seconds=36 * 3600,
+            stale_fix_seconds=14 * 24 * 3600,
+            present_ok_summary="леджер ROI на месте",
+            missing_status="watch",
+        ),
+    ]
+
+
+def _is_allow_snapshot(payload: Mapping[str, Any]) -> bool:
+    decision = payload.get("decision")
+    if isinstance(decision, Mapping):
+        if str(decision.get("final_decision") or "").upper() == "ALLOW":
+            return True
+        if decision.get("active_publication_allow") is True:
+            return True
+    if str(payload.get("final_decision") or "").upper() == "ALLOW":
+        return True
+    if payload.get("active_publication_allow") is True:
+        return True
+    # Outcome rows keep the ALLOW token inside decision_key.
+    key = str(payload.get("decision_key") or payload.get("decision_id") or "")
+    return ":ALLOW:" in key.upper()
+
+
+def _recent_allow_row(root: Path, now: datetime) -> Dict[str, Any]:
+    path = root / "data" / "decision_snapshots.jsonl"
+    if not path.is_file():
+        return _row(
+            row_id="publication.last_allow",
+            group="publication",
+            title="Последний ALLOW-сигнал",
+            status="watch",
+            summary="нет журнала снимков решений",
+            source=str(path),
+        )
+    last_allow_at: Optional[datetime] = None
+    try:
+        size = path.stat().st_size
+        # Tail-scan only: full journal can be multi-hundred MB.
+        with path.open("rb") as handle:
+            handle.seek(max(0, size - 8_000_000))
+            raw = handle.read()
+        text = raw.decode("utf-8", "ignore")
+        for line in text.splitlines():
+            try:
+                payload = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(payload, dict) or not _is_allow_snapshot(payload):
+                continue
+            stamp = (
+                payload.get("decision_created_at_utc")
+                or payload.get("created_at_utc")
+                or payload.get("recorded_at_utc")
+                or payload.get("timestamp_utc")
+            )
+            age = _age_seconds(now, stamp)
+            if age is None:
+                continue
+            candidate = datetime.fromtimestamp(
+                now.timestamp() - age, tz=timezone.utc
+            )
+            if last_allow_at is None or candidate > last_allow_at:
+                last_allow_at = candidate
+    except OSError:
+        return _row(
+            row_id="publication.last_allow",
+            group="publication",
+            title="Последний ALLOW-сигнал",
+            status="watch",
+            summary="не удалось прочитать снимки решений",
+            source=str(path),
+        )
+
+    if last_allow_at is None:
+        age = max(0.0, now.timestamp() - path.stat().st_mtime)
+        return _row(
+            row_id="publication.last_allow",
+            group="publication",
+            title="Последний ALLOW-сигнал",
+            status="watch",
+            summary=(
+                "в хвосте журнала нет свежего ALLOW "
+                f"(файл обновлялся {_fmt_hours(age)} назад)"
+            ),
+            metrics={"file_age_seconds": round(age, 1)},
+            source=str(path),
+        )
+
+    age = max(0.0, (now - last_allow_at).total_seconds())
+    if age >= 7 * 24 * 3600:
+        status = "fix"
+        summary = f"ALLOW не было {_fmt_hours(age)} — долгая тишина"
+    elif age >= 48 * 3600:
+        status = "watch"
+        summary = f"последний ALLOW {_fmt_hours(age)} назад"
+    else:
+        status = "ok"
+        summary = f"последний ALLOW {_fmt_hours(age)} назад"
+    return _row(
+        row_id="publication.last_allow",
+        group="publication",
+        title="Последний ALLOW-сигнал",
+        status=status,
+        summary=summary,
+        metrics={
+            "last_allow_at_utc": _iso(last_allow_at),
+            "age_seconds": round(age, 1),
+        },
+        source=str(path),
+    )
+
+
 def evaluate_ops_status(
     root: os.PathLike[str] | str,
     *,
@@ -859,23 +1312,15 @@ def evaluate_ops_status(
     current = _utc_now(now)
     rows: List[Dict[str, Any]] = []
     rows.extend(_resource_rows(project, current, runtime))
+    rows.extend(_storage_rows(project, current))
     rows.extend(_champion_rows(project, current))
+    rows.append(_recent_allow_row(project, current))
     rows.extend(_research_health_rows(project, current))
     rows.extend(_shadow_ml_rows(project, current))
+    rows.extend(_prediction_freshness_rows(project, current))
     rows.extend(_reputation_rows(project, current))
-    rows.append(
-        _file_age_row(
-            row_id="journals.observations",
-            group="runtime",
-            title="Журнал наблюдений",
-            path=project / "data" / "observation_history.jsonl",
-            now=current,
-            stale_watch_seconds=6 * 3600,
-            stale_fix_seconds=36 * 3600,
-            present_ok_summary="журнал наблюдений на месте",
-            missing_status="fix",
-        )
-    )
+    rows.extend(_factor_aux_rows(project, current))
+    rows.extend(_journal_rows(project, current))
 
     counts = {"ok": 0, "watch": 0, "fix": 0, "skipped": 0}
     worst = "ok"
