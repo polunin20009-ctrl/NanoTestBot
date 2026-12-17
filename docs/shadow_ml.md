@@ -97,6 +97,30 @@ outcomes as features. The label is still whether a goal happened by 90, so the
 head answers “would this have been a good signal?”, not “copy the current bot”.
 Nothing from this head is applied to Telegram.
 
+### Shadow NN publish policies (separate journal)
+
+On top of the NN publish score, a second shadow-only layer fits two accept
+thresholds from resolved `goal_to90_normal_time` labels:
+
+- `max_hit` — highest empirical hit-rate among accepted rows (with a minimum
+  accept count);
+- `balance` — requires hit-rate at least partway from the sample base rate
+  toward the max-hit rate (default lift `0.45`), then maximizes coverage so
+  volume stays useful; falls back to F-beta if that band is empty.
+
+Outputs:
+
+- `stats/shadow_nn_policy.json` — fitted thresholds and fit metrics;
+- `data/shadow_nn_policy_journal.jsonl` — per-observation dual decisions.
+
+Enabled by default with `ENABLE_SHADOW_NN_POLICY=true` and
+`SHADOW_NN_POLICY_AUTO_REFIT=true`. The shadow-ML daemon refits on startup and
+on its periodic schedule (default every 6 hours) by joining
+`shadow_ml_nn_predictions.jsonl` with the observation reconcile index. Each new
+NN prediction also appends a policy decision when a policy artifact exists.
+Manual fit: `scripts/fit_shadow_nn_policy.py`. Both modes stay
+`production_applied=false` and never change Telegram.
+
 `ENABLE_SHADOW_ML_NN_CHALLENGER=true` and `SHADOW_ML_NN_AUTO_RETRAIN=true` by
 default: the same shadow-ML daemon trains and refreshes the NN artifact on the
 usual schedule (startup plus periodic scans; not after every outcome unless

@@ -680,6 +680,120 @@ def _shadow_ml_rows(root: Path, now: datetime) -> List[Dict[str, Any]]:
                 source=str(model_path),
             )
         )
+    rows.extend(_shadow_nn_policy_rows(root, now))
+    return rows
+
+
+def _shadow_nn_policy_rows(root: Path, now: datetime) -> List[Dict[str, Any]]:
+    policy_path = root / "stats" / "shadow_nn_policy.json"
+    journal_path = root / "data" / "shadow_nn_policy_journal.jsonl"
+    artifact = _read_json(policy_path)
+    rows: List[Dict[str, Any]] = []
+    if artifact is None:
+        rows.append(
+            _row(
+                row_id="shadow_ml.nn_policy",
+                group="shadow_ml",
+                title="Политики нейросети (проходимость / баланс)",
+                status="watch",
+                summary="политики ещё не подобраны — журнал ждёт первую подгонку",
+                source=str(policy_path),
+            )
+        )
+    else:
+        production = bool(artifact.get("production_applied"))
+        status = "ok"
+        modes = artifact.get("modes") if isinstance(artifact.get("modes"), dict) else {}
+        max_hit = modes.get("max_hit") if isinstance(modes.get("max_hit"), dict) else {}
+        balance = modes.get("balance") if isinstance(modes.get("balance"), dict) else {}
+        artifact_status = str(artifact.get("status") or "")
+        if production:
+            status = "fix"
+            summary = "политики случайно помечены как боевые — так быть не должно"
+        elif artifact_status == "offline_ready" and max_hit and balance:
+            summary = (
+                "тени: макс. проходимость от "
+                f"{max_hit.get('threshold_pct')}% "
+                f"(~{round(100 * float(max_hit.get('hit_rate') or 0))}% заходов), "
+                f"баланс от {balance.get('threshold_pct')}% "
+                f"(~{round(100 * float(balance.get('hit_rate') or 0))}% / "
+                f"охват ~{round(100 * float(balance.get('coverage') or 0))}%)"
+            )
+        elif artifact_status == "collecting":
+            status = "watch"
+            summary = "политики ещё копят размеченную историю"
+        else:
+            status = "watch"
+            summary = f"политики в статусе {artifact_status or 'неизвестно'}"
+        rows.append(
+            _row(
+                row_id="shadow_ml.nn_policy",
+                group="shadow_ml",
+                title="Политики нейросети (проходимость / баланс)",
+                status=status,
+                summary=summary,
+                metrics={
+                    "artifact_status": artifact_status,
+                    "production_applied": production,
+                    "max_hit_threshold_pct": max_hit.get("threshold_pct"),
+                    "max_hit_hit_rate": max_hit.get("hit_rate"),
+                    "balance_threshold_pct": balance.get("threshold_pct"),
+                    "balance_hit_rate": balance.get("hit_rate"),
+                    "balance_coverage": balance.get("coverage"),
+                    "created_at_utc": artifact.get("created_at_utc"),
+                },
+                source=str(policy_path),
+            )
+        )
+
+    if artifact is None:
+        rows.append(
+            _row(
+                row_id="shadow_ml.nn_policy_journal",
+                group="shadow_ml",
+                title="Журнал политик нейросети",
+                status="skipped",
+                summary="политик ещё нет — журнал не ждём",
+                source=str(journal_path),
+            )
+        )
+        return rows
+    if not journal_path.is_file():
+        rows.append(
+            _row(
+                row_id="shadow_ml.nn_policy_journal",
+                group="shadow_ml",
+                title="Журнал политик нейросети",
+                status="watch",
+                summary="политики есть, журнала решений ещё нет",
+                source=str(journal_path),
+            )
+        )
+        return rows
+    age = max(0.0, now.timestamp() - journal_path.stat().st_mtime)
+    if age >= 7 * 24 * 3600:
+        status = "fix"
+        summary = f"журнал политик не обновлялся {_fmt_hours(age)}"
+    elif age >= 48 * 3600:
+        status = "watch"
+        summary = f"журнал политик давно не обновлялся ({_fmt_hours(age)})"
+    else:
+        status = "ok"
+        summary = f"журнал политик свежий (обновлялся {_fmt_hours(age)} назад)"
+    rows.append(
+        _row(
+            row_id="shadow_ml.nn_policy_journal",
+            group="shadow_ml",
+            title="Журнал политик нейросети",
+            status=status,
+            summary=summary,
+            metrics={
+                "age_seconds": round(age, 1),
+                "size_bytes": _path_size(journal_path),
+            },
+            source=str(journal_path),
+        )
+    )
     return rows
 
 

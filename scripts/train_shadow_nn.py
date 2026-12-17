@@ -37,9 +37,11 @@ def _assert_safe_output(input_path: str, output: Path) -> None:
             _normalized_path(bot.SHADOW_ML_PREDICTIONS_FILE),
             _normalized_path(bot.SHADOW_ML_ROLLING_PREDICTIONS_FILE),
             _normalized_path(bot.SHADOW_ML_NN_PREDICTIONS_FILE),
+            _normalized_path(bot.SHADOW_NN_POLICY_JOURNAL_FILE),
             _normalized_path(bot.SHADOW_ML_MODEL_FILE),
             _normalized_path(bot.SHADOW_ML_ROLLING_MODEL_FILE),
             _normalized_path(bot.SHADOW_ML_NN_MODEL_FILE),
+            _normalized_path(bot.SHADOW_NN_POLICY_FILE),
         }
     )
     if _normalized_path(output) in protected:

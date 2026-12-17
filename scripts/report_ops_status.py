@@ -28,6 +28,7 @@ def _assert_safe_output(output: Path, root: Path) -> None:
         _normalized_path(root / "stats" / "shadow_ml_model.json"),
         _normalized_path(root / "stats" / "shadow_ml_rolling_model.json"),
         _normalized_path(root / "stats" / "shadow_ml_nn_model.json"),
+        _normalized_path(root / "stats" / "shadow_nn_policy.json"),
         _normalized_path(root / "stats" / "automatic_publication_champion.json"),
         _normalized_path(root / "stats" / "research_health.json"),
         _normalized_path(root / "stats" / "signal_reputation.json"),
