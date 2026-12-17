@@ -78,12 +78,19 @@ from shadow_ml import (
     NN_ARTIFACT_ROLE,
     NN_ARTIFACT_TYPE,
     NN_FEATURE_PROFILE,
+    POLICY_ARTIFACT_ROLE,
+    POLICY_ARTIFACT_TYPE,
     ROLLING_ARTIFACT_ROLE,
     ROLLING_ARTIFACT_TYPE,
     DEFAULT_ROLLING_TRAIN_LOOKBACK_DAYS,
     ROLLING_FEATURE_PROFILE,
     ShadowMLConfig,
+    ShadowNNPolicyConfig,
     append_prediction_record as append_shadow_ml_prediction_record,
+    build_policy_decision_record,
+    collect_scored_examples_from_nn_predictions,
+    decide_shadow_nn_policy,
+    fit_shadow_nn_policy,
     load_model as load_shadow_ml_model_file,
     prediction_input_fingerprint,
     predict_shadow,
@@ -91,6 +98,7 @@ from shadow_ml import (
     predict_shadow_rolling,
     rolling_prediction_input_fingerprint,
     save_model as save_shadow_ml_model_file,
+    summarize_policy_artifact,
     summarize_training_data as summarize_shadow_ml_training_data,
     summarize_rolling_training_data as summarize_shadow_rolling_training_data,
     train_shadow_model,
@@ -721,7 +729,11 @@ ENABLE_SHADOW_ML_ROLLING_CHALLENGER = _parse_env_bool(
 ENABLE_SHADOW_ML_NN_CHALLENGER = _parse_env_bool(
     "ENABLE_SHADOW_ML_NN_CHALLENGER", True
 )
+ENABLE_SHADOW_NN_POLICY = _parse_env_bool("ENABLE_SHADOW_NN_POLICY", True)
 SHADOW_ML_NN_AUTO_RETRAIN = _parse_env_bool("SHADOW_ML_NN_AUTO_RETRAIN", True)
+SHADOW_NN_POLICY_AUTO_REFIT = _parse_env_bool(
+    "SHADOW_NN_POLICY_AUTO_REFIT", True
+)
 SHADOW_ML_NN_RETRAIN_ON_OUTCOME = _parse_env_bool(
     "SHADOW_ML_NN_RETRAIN_ON_OUTCOME", False
 )
@@ -813,6 +825,47 @@ SHADOW_ML_NN_PREDICTION_ROTATE_MAX_BYTES = max(
             str(50 * 1024 * 1024),
         )
     ),
+)
+SHADOW_NN_POLICY_FILE = os.environ.get(
+    "SHADOW_NN_POLICY_FILE",
+    os.path.join("stats", "shadow_nn_policy.json"),
+)
+SHADOW_NN_POLICY_JOURNAL_FILE = os.environ.get(
+    "SHADOW_NN_POLICY_JOURNAL_FILE",
+    os.path.join("data", "shadow_nn_policy_journal.jsonl"),
+)
+SHADOW_NN_POLICY_JOURNAL_ROTATE_MAX_BYTES = max(
+    0,
+    int(
+        os.environ.get(
+            "SHADOW_NN_POLICY_JOURNAL_ROTATE_MAX_BYTES",
+            str(50 * 1024 * 1024),
+        )
+    ),
+)
+SHADOW_NN_POLICY_MIN_ACCEPTED = max(
+    1, int(os.environ.get("SHADOW_NN_POLICY_MIN_ACCEPTED", "30"))
+)
+SHADOW_NN_POLICY_MIN_FIT_EXAMPLES = max(
+    1, int(os.environ.get("SHADOW_NN_POLICY_MIN_FIT_EXAMPLES", "80"))
+)
+SHADOW_NN_POLICY_BALANCE_HIT_WEIGHT = min(
+    1.0,
+    max(
+        0.0,
+        float(os.environ.get("SHADOW_NN_POLICY_BALANCE_HIT_WEIGHT", "0.65")),
+    ),
+)
+SHADOW_NN_POLICY_BALANCE_HIT_LIFT = min(
+    1.0,
+    max(
+        0.0,
+        float(os.environ.get("SHADOW_NN_POLICY_BALANCE_HIT_LIFT", "0.45")),
+    ),
+)
+SHADOW_NN_POLICY_REFIT_INTERVAL_SECONDS = max(
+    60.0,
+    float(os.environ.get("SHADOW_NN_POLICY_REFIT_INTERVAL_SECONDS", str(6 * 3600))),
 )
 SHADOW_ML_PREDICTION_ROTATE_MAX_BYTES = max(
     0,
@@ -2301,6 +2354,22 @@ def log_feature_flags() -> None:
         SHADOW_ML_NN_MODEL_FILE,
         SHADOW_ML_NN_PREDICTIONS_FILE,
         SHADOW_ML_NN_PREDICTION_ROTATE_MAX_BYTES,
+    )
+    logger.info(
+        "[SHADOW_NN_POLICY_CONFIG] enabled=%s auto_refit=%s shadow_only=true "
+        "production_apply=false min_accepted=%s min_fit_examples=%s "
+        "balance_hit_weight=%s balance_hit_lift=%s refit_interval_seconds=%s "
+        "policy_file=%s journal_file=%s rotate_max_bytes=%s",
+        ENABLE_SHADOW_NN_POLICY,
+        SHADOW_NN_POLICY_AUTO_REFIT,
+        SHADOW_NN_POLICY_MIN_ACCEPTED,
+        SHADOW_NN_POLICY_MIN_FIT_EXAMPLES,
+        SHADOW_NN_POLICY_BALANCE_HIT_WEIGHT,
+        SHADOW_NN_POLICY_BALANCE_HIT_LIFT,
+        SHADOW_NN_POLICY_REFIT_INTERVAL_SECONDS,
+        SHADOW_NN_POLICY_FILE,
+        SHADOW_NN_POLICY_JOURNAL_FILE,
+        SHADOW_NN_POLICY_JOURNAL_ROTATE_MAX_BYTES,
     )
     logger.info(
         "[SHADOW_CANDIDATE_CONFIG] enabled=%s shadow_only=true "
@@ -21931,6 +22000,15 @@ def predict_and_append_shadow_nn_ml(
                 publish.get("calibrated_probability_pct"),
                 publish.get("recommend_publish"),
             )
+            _append_shadow_nn_policy_decision(
+                observation_id=observation_id,
+                fixture_id=record["fixture_id"],
+                minute=record["minute"],
+                publish_payload=publish,
+                to90_payload=to90,
+                nn_model_id=model_id,
+                nn_prediction_key=str(record.get("prediction_key") or ""),
+            )
         return bool(appended)
     except Exception:
         logger.exception(
@@ -21939,6 +22017,234 @@ def predict_and_append_shadow_nn_ml(
             observation_id,
         )
         return False
+
+
+def _shadow_nn_policy_config() -> ShadowNNPolicyConfig:
+    return ShadowNNPolicyConfig(
+        min_accepted=int(SHADOW_NN_POLICY_MIN_ACCEPTED),
+        min_fit_examples=int(SHADOW_NN_POLICY_MIN_FIT_EXAMPLES),
+        balance_hit_weight=float(SHADOW_NN_POLICY_BALANCE_HIT_WEIGHT),
+        balance_hit_lift=float(SHADOW_NN_POLICY_BALANCE_HIT_LIFT),
+    )
+
+
+_shadow_nn_policy_cache: Dict[str, Any] = {}
+_shadow_nn_policy_cache_path = ""
+_shadow_nn_policy_cache_mtime_ns: Optional[int] = None
+_shadow_nn_policy_next_refit_monotonic = 0.0
+_shadow_nn_policy_lock = threading.RLock()
+
+
+def invalidate_shadow_nn_policy_cache() -> None:
+    global _shadow_nn_policy_cache
+    global _shadow_nn_policy_cache_path
+    global _shadow_nn_policy_cache_mtime_ns
+    with _shadow_nn_policy_lock:
+        _shadow_nn_policy_cache = {}
+        _shadow_nn_policy_cache_path = ""
+        _shadow_nn_policy_cache_mtime_ns = None
+
+
+def load_shadow_nn_policy_cached(
+    *,
+    force: bool = False,
+) -> Dict[str, Any]:
+    global _shadow_nn_policy_cache
+    global _shadow_nn_policy_cache_path
+    global _shadow_nn_policy_cache_mtime_ns
+    active = os.path.abspath(SHADOW_NN_POLICY_FILE)
+    with _shadow_nn_policy_lock:
+        mtime_ns: Optional[int]
+        try:
+            mtime_ns = os.stat(active).st_mtime_ns
+        except OSError:
+            mtime_ns = None
+        same_path = _shadow_nn_policy_cache_path == active
+        same_mtime = (
+            mtime_ns is not None
+            and _shadow_nn_policy_cache_mtime_ns == mtime_ns
+        )
+        if (
+            not force
+            and same_path
+            and same_mtime
+            and isinstance(_shadow_nn_policy_cache, dict)
+            and _shadow_nn_policy_cache
+        ):
+            return copy.deepcopy(_shadow_nn_policy_cache)
+        payload = load_shadow_ml_model_file(active)
+        if not isinstance(payload, dict) or not payload:
+            _shadow_nn_policy_cache = {}
+            _shadow_nn_policy_cache_path = active
+            _shadow_nn_policy_cache_mtime_ns = mtime_ns
+            return {}
+        if str(payload.get("artifact_type") or "") not in {
+            "",
+            POLICY_ARTIFACT_TYPE,
+        }:
+            logger.warning(
+                "[SHADOW_NN_POLICY] unexpected artifact_type=%s path=%s",
+                payload.get("artifact_type"),
+                active,
+            )
+        _shadow_nn_policy_cache = copy.deepcopy(payload)
+        _shadow_nn_policy_cache_path = active
+        _shadow_nn_policy_cache_mtime_ns = mtime_ns
+        return copy.deepcopy(payload)
+
+
+def _append_shadow_nn_policy_decision(
+    *,
+    observation_id: str,
+    fixture_id: Any,
+    minute: Any,
+    publish_payload: Mapping[str, Any],
+    to90_payload: Mapping[str, Any],
+    nn_model_id: str,
+    nn_prediction_key: str,
+) -> bool:
+    if not ENABLE_SHADOW_NN_POLICY:
+        return False
+    try:
+        score = _safe_float(
+            publish_payload.get("calibrated_probability_pct"),
+            float("nan"),
+        )
+        if not math.isfinite(score):
+            score = _safe_float(
+                to90_payload.get("calibrated_probability_pct"),
+                float("nan"),
+            )
+        if not math.isfinite(score):
+            return False
+        artifact = load_shadow_nn_policy_cached()
+        if not artifact:
+            return False
+        decision = decide_shadow_nn_policy(artifact, float(score))
+        record = build_policy_decision_record(
+            observation_id=observation_id,
+            fixture_id=fixture_id,
+            minute=minute,
+            score_pct=float(score),
+            decision=decision,
+            nn_model_id=nn_model_id,
+            nn_prediction_key=nn_prediction_key,
+            created_at_utc=_utc_now_iso(),
+        )
+        appended = append_shadow_ml_prediction_record(
+            SHADOW_NN_POLICY_JOURNAL_FILE,
+            record,
+            rotate_max_bytes=SHADOW_NN_POLICY_JOURNAL_ROTATE_MAX_BYTES,
+        )
+        if appended:
+            modes = (
+                decision.get("modes")
+                if isinstance(decision.get("modes"), dict)
+                else {}
+            )
+            max_hit = (
+                modes.get("max_hit") if isinstance(modes.get("max_hit"), dict) else {}
+            )
+            balance = (
+                modes.get("balance") if isinstance(modes.get("balance"), dict) else {}
+            )
+            logger.info(
+                "[SHADOW_NN_POLICY_DECISION] observation_id=%s fixture_id=%s "
+                "minute=%s score=%s max_hit=%s balance=%s production_apply=false",
+                observation_id,
+                fixture_id,
+                minute,
+                score,
+                max_hit.get("recommend"),
+                balance.get("recommend"),
+            )
+        return bool(appended)
+    except Exception:
+        logger.exception(
+            "[SHADOW_NN_POLICY_DECISION_ERROR] observation_id=%s "
+            "production_unchanged=true",
+            observation_id,
+        )
+        return False
+
+
+def fit_shadow_nn_policy_once(
+    *,
+    force: bool = False,
+    trigger: str = "manual",
+) -> Dict[str, Any]:
+    """Refit dual shadow publish policies from NN scores + resolved outcomes."""
+    global _shadow_nn_policy_next_refit_monotonic
+    result: Dict[str, Any] = {
+        "ok": False,
+        "skipped": False,
+        "trigger": trigger,
+        "force": bool(force),
+        "path": os.path.abspath(SHADOW_NN_POLICY_FILE),
+        "examples": 0,
+        "status": None,
+        "summary": None,
+        "error": None,
+    }
+    if not (ENABLE_SHADOW_NN_POLICY and SHADOW_NN_POLICY_AUTO_REFIT) and not force:
+        result["skipped"] = True
+        result["error"] = "disabled"
+        return result
+    now_mono = time.monotonic()
+    if (
+        not force
+        and now_mono < float(_shadow_nn_policy_next_refit_monotonic)
+    ):
+        result["skipped"] = True
+        result["error"] = "interval"
+        return result
+    try:
+        reconcile_db = _observation_reconcile_index_path(OBSERVATION_HISTORY_FILE)
+        examples = collect_scored_examples_from_nn_predictions(
+            SHADOW_ML_NN_PREDICTIONS_FILE,
+            reconcile_db_path=reconcile_db,
+        )
+        result["examples"] = len(examples)
+        artifact = fit_shadow_nn_policy(
+            examples,
+            config=_shadow_nn_policy_config(),
+            now=datetime.now(timezone.utc),
+            source={
+                "predictions_file": os.path.abspath(SHADOW_ML_NN_PREDICTIONS_FILE),
+                "reconcile_db": os.path.abspath(reconcile_db),
+                "trigger": trigger,
+            },
+        )
+        save_shadow_ml_model_file(SHADOW_NN_POLICY_FILE, artifact)
+        invalidate_shadow_nn_policy_cache()
+        load_shadow_nn_policy_cached(force=True)
+        summary = summarize_policy_artifact(artifact)
+        result["ok"] = True
+        result["status"] = artifact.get("status")
+        result["summary"] = summary
+        _shadow_nn_policy_next_refit_monotonic = (
+            time.monotonic() + float(SHADOW_NN_POLICY_REFIT_INTERVAL_SECONDS)
+        )
+        logger.info(
+            "[SHADOW_NN_POLICY_REFIT] trigger=%s examples=%s status=%s "
+            "max_hit_threshold=%s balance_threshold=%s production_apply=false",
+            trigger,
+            len(examples),
+            artifact.get("status"),
+            ((summary.get("modes") or {}).get("max_hit") or {}).get("threshold_pct"),
+            ((summary.get("modes") or {}).get("balance") or {}).get("threshold_pct"),
+        )
+        return result
+    except Exception as exc:
+        result["error"] = str(exc)
+        logger.exception(
+            "[SHADOW_NN_POLICY_REFIT_ERROR] trigger=%s production_unchanged=true",
+            trigger,
+        )
+        _shadow_nn_policy_next_refit_monotonic = (
+            time.monotonic() + min(900.0, float(SHADOW_NN_POLICY_REFIT_INTERVAL_SECONDS))
+        )
+        return result
 
 
 def apply_primary_rolling_ml_probability(
@@ -26175,6 +26481,8 @@ def shadow_ml_daemon() -> None:
                     trigger="startup",
                 )
                 _update_shadow_nn_schedule_after_scan(nn_startup_result)
+    if ENABLE_SHADOW_NN_POLICY and SHADOW_NN_POLICY_AUTO_REFIT:
+        fit_shadow_nn_policy_once(force=True, trigger="startup")
     if ENABLE_SHADOW_ML_ROLLING_CHALLENGER:
         rolling_model = load_shadow_rolling_model_cached(force=True)
         if SHADOW_ML_ROLLING_AUTO_RETRAIN:
@@ -26216,6 +26524,8 @@ def shadow_ml_daemon() -> None:
             process_shadow_rolling_retrain_wakeup(trigger=trigger)
         if ENABLE_SHADOW_ML_NN_CHALLENGER and SHADOW_ML_NN_AUTO_RETRAIN:
             process_shadow_nn_retrain_wakeup(trigger=trigger)
+        if ENABLE_SHADOW_NN_POLICY and SHADOW_NN_POLICY_AUTO_REFIT:
+            fit_shadow_nn_policy_once(trigger=trigger)
     logger.info("[SHADOW_ML_DAEMON] stopped")
 
 
@@ -26225,6 +26535,7 @@ def start_shadow_ml_daemon() -> None:
         ENABLE_SHADOW_ML
         or ENABLE_SHADOW_ML_ROLLING_CHALLENGER
         or ENABLE_SHADOW_ML_NN_CHALLENGER
+        or ENABLE_SHADOW_NN_POLICY
     ):
         logger.info("[SHADOW_ML_DAEMON] disabled")
         return
@@ -26234,6 +26545,7 @@ def start_shadow_ml_daemon() -> None:
             ENABLE_SHADOW_ML_ROLLING_CHALLENGER
             and SHADOW_ML_ROLLING_AUTO_RETRAIN
         )
+        or (ENABLE_SHADOW_NN_POLICY and SHADOW_NN_POLICY_AUTO_REFIT)
         or (ENABLE_SHADOW_ML_NN_CHALLENGER and SHADOW_ML_NN_AUTO_RETRAIN)
     )
     if not any_auto_retrain:
@@ -26243,6 +26555,8 @@ def start_shadow_ml_daemon() -> None:
             load_shadow_rolling_model_cached(force=True)
         if ENABLE_SHADOW_ML_NN_CHALLENGER:
             load_shadow_nn_model_cached(force=True)
+        if ENABLE_SHADOW_NN_POLICY:
+            load_shadow_nn_policy_cached(force=True)
         logger.info(
             "[SHADOW_ML_DAEMON] auto_retrain=false "
             "rolling_auto_retrain=false nn_auto_retrain=false model_load_only=true"

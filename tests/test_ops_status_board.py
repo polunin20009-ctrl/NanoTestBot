@@ -149,6 +149,8 @@ def test_ops_status_champion_and_nn_collecting(tmp_path: Path) -> None:
     assert "offline_min_span_days" in str(
         by_id["shadow_ml.nn"]["metrics"].get("readiness_reasons")
     )
+    assert by_id["shadow_ml.nn_policy"]["status"] == "watch"
+    assert "политик" in by_id["shadow_ml.nn_policy"]["summary"].lower()
     assert report["overall"] == "fix"
     table = render_ops_status_table(report)
     assert "Discovery profile" not in table

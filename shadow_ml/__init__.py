@@ -38,6 +38,19 @@ from .nn_model import (
     predict_shadow_nn,
     train_shadow_nn_model,
 )
+from .nn_policy import (
+    POLICY_ALGORITHM_VERSION,
+    POLICY_ARTIFACT_ROLE,
+    POLICY_ARTIFACT_TYPE,
+    POLICY_MODES,
+    POLICY_RECORD_TYPE,
+    ShadowNNPolicyConfig,
+    build_policy_decision_record,
+    collect_scored_examples_from_nn_predictions,
+    decide_shadow_nn_policy,
+    fit_shadow_nn_policy,
+    summarize_policy_artifact,
+)
 from .champion import CandidateComparison, compare_holdout_metrics, save_candidate
 
 __all__ = [
@@ -71,4 +84,15 @@ __all__ = [
     "ShadowNNTrainingKnobs",
     "predict_shadow_nn",
     "train_shadow_nn_model",
+    "POLICY_ALGORITHM_VERSION",
+    "POLICY_ARTIFACT_ROLE",
+    "POLICY_ARTIFACT_TYPE",
+    "POLICY_MODES",
+    "POLICY_RECORD_TYPE",
+    "ShadowNNPolicyConfig",
+    "build_policy_decision_record",
+    "collect_scored_examples_from_nn_predictions",
+    "decide_shadow_nn_policy",
+    "fit_shadow_nn_policy",
+    "summarize_policy_artifact",
 ]
