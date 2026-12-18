@@ -86,16 +86,25 @@ Outputs:
 
 - `stats/shadow_ml_nn_model.json`;
 - `data/shadow_ml_nn_predictions.jsonl`;
-- feature profile `incumbent_plus_decision_v1`;
+- feature profile `incumbent_plus_ml_foundation_v1` (legacy artifacts may still
+  be `incumbent_plus_decision_v1` until the next NN retrain);
 - artifact role `nn_challenger`.
+
+The NN residual base prefers shadow ML when available, in order:
+`rolling_ml_primary` → rolling challenger → static challenger → bot `pre_ml`.
+Bot pre-ML probabilities remain explicit features so the network can learn the
+hand-off toward an ML-first world. Live NN predictions attach static/rolling
+challenger scores onto the observation before inference; training joins the
+same scores from the static/rolling prediction journals.
 
 The NN also trains a shadow-only **publish** head (`recommend_publish`). It sees
 frozen decision thresholds and gates (to90 floor, next15 floor, margins, live
 gate, readiness, channel filter, rolling-ML primary, router numbers) plus the
-usual live features. It does **not** see `final_decision`, Telegram delivery, or
-outcomes as features. The label is still whether a goal happened by 90, so the
-head answers “would this have been a good signal?”, not “copy the current bot”.
-Nothing from this head is applied to Telegram.
+usual live features and the ML foundation block. It does **not** see
+`final_decision`, Telegram delivery, or outcomes as features. The label is
+still whether a goal happened by 90, so the head answers “would this have been
+a good signal?”, not “copy the current bot”. Nothing from this head is applied
+to Telegram.
 
 ### Shadow NN publish policies (separate journal)
 

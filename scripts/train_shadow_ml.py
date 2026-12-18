@@ -196,6 +196,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             records,
             config=bot._shadow_ml_config(),
             now=train_now,
+            static_predictions_path=bot.SHADOW_ML_PREDICTIONS_FILE,
+            rolling_predictions_path=bot.SHADOW_ML_ROLLING_PREDICTIONS_FILE,
         )
     else:
         artifact = train_shadow_model(

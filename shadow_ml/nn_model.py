@@ -15,11 +15,18 @@ from datetime import datetime
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 from . import model as core
+from .ml_foundation import (
+    ml_foundation_feature_values,
+    ml_foundation_probability,
+)
 
 NN_ARTIFACT_TYPE = "shadow_ml_nn_model"
 NN_ARTIFACT_ROLE = "nn_challenger"
 NN_ALGORITHM_VERSION = "residual_mlp_stdlib_v2"
-NN_FEATURE_PROFILE = "incumbent_plus_decision_v1"
+# Legacy profile kept readable so already-trained artifacts keep their bot-base
+# residual until the next NN retrain writes the ML-foundation profile.
+NN_FEATURE_PROFILE_LEGACY = "incumbent_plus_decision_v1"
+NN_FEATURE_PROFILE = "incumbent_plus_ml_foundation_v1"
 NN_TARGET_NAMES = ("next15", "to90", "publish")
 PUBLISH_TARGET = "publish"
 _PUBLISH_SKIP_KEYS = {
@@ -109,9 +116,43 @@ def _cap_publish_extras(
     return numeric, categorical
 
 
+def _uses_ml_foundation(artifact_or_profile: Any) -> bool:
+    if isinstance(artifact_or_profile, Mapping):
+        profile = str(artifact_or_profile.get("feature_profile") or "")
+    else:
+        profile = str(artifact_or_profile or "")
+    return profile == NN_FEATURE_PROFILE
+
+
+def _with_ml_foundation_features(
+    numeric: Dict[str, float],
+    categorical: Dict[str, str],
+    record: Mapping[str, Any],
+) -> tuple[Dict[str, float], Dict[str, str]]:
+    ml_numeric, ml_categorical = ml_foundation_feature_values(record)
+    merged_numeric = dict(numeric)
+    merged_categorical = dict(categorical)
+    merged_numeric.update(ml_numeric)
+    merged_categorical.update(ml_categorical)
+    # Keep bot pre-ML probabilities visible even when residual base is ML.
+    probabilities = core._as_mapping(record.get("probabilities"))
+    for key in (
+        "pre_ml_prob_next_15",
+        "pre_ml_prob_to90",
+        "baseline_prob_next_15",
+        "baseline_prob_to90",
+    ):
+        value = core._normalise_probability(probabilities.get(key))
+        if value is not None:
+            merged_numeric[f"bot.{key}"] = value * 100.0
+    return merged_numeric, merged_categorical
+
+
 def _publish_feature_values(
     record: Mapping[str, Any],
     knobs: Optional[ShadowNNTrainingKnobs] = None,
+    *,
+    include_ml_foundation: bool = True,
 ) -> tuple[Dict[str, float], Dict[str, str]]:
     """Incumbent live features plus frozen decision thresholds and gates.
 
@@ -121,6 +162,11 @@ def _publish_feature_values(
 
     selected = knobs or ShadowNNTrainingKnobs()
     base_numeric, base_categorical = core._feature_values(record)
+    if include_ml_foundation:
+        # Keep ML foundation outside the capped decision-gate budget.
+        base_numeric, base_categorical = _with_ml_foundation_features(
+            base_numeric, base_categorical, record
+        )
     numeric = dict(base_numeric)
     categorical = dict(base_categorical)
     for key in (
@@ -152,35 +198,74 @@ def _nn_feature_values(
     record: Mapping[str, Any],
     target: str,
     knobs: Optional[ShadowNNTrainingKnobs] = None,
+    *,
+    include_ml_foundation: bool = True,
 ) -> tuple[Dict[str, float], Dict[str, str]]:
     if target == PUBLISH_TARGET:
-        return _publish_feature_values(record, knobs=knobs)
-    return core._feature_values(record)
+        return _publish_feature_values(
+            record,
+            knobs=knobs,
+            include_ml_foundation=include_ml_foundation,
+        )
+    numeric, categorical = core._feature_values(record)
+    if include_ml_foundation:
+        return _with_ml_foundation_features(numeric, categorical, record)
+    return numeric, categorical
 
 
 def _nn_base_probability(
     record: Mapping[str, Any],
     target: str,
+    *,
+    use_ml_foundation: bool = False,
 ) -> Optional[float]:
-    if target == PUBLISH_TARGET:
-        return core._target_base_probability(record, "to90")
-    return core._target_base_probability(record, target)
+    sample_target = "to90" if target == PUBLISH_TARGET else target
+    if use_ml_foundation:
+        ml_probability = ml_foundation_probability(record, sample_target)
+        if ml_probability is not None:
+            return ml_probability
+    return core._target_base_probability(record, sample_target)
 
 
 def _nn_target_samples(
     eligible: Sequence[Mapping[str, Any]],
     target: str,
     knobs: Optional[ShadowNNTrainingKnobs] = None,
+    *,
+    use_ml_foundation: bool = True,
 ) -> List[Dict[str, Any]]:
     sample_target = "to90" if target == PUBLISH_TARGET else target
     selected = knobs or ShadowNNTrainingKnobs()
-    return core._build_target_samples(
-        eligible,
-        sample_target,
-        feature_extractor=lambda record: _nn_feature_values(
-            record, target, knobs=selected
-        ),
-    )
+    samples: List[Dict[str, Any]] = []
+    for item in eligible:
+        record = core._as_mapping(item.get("record"))
+        target_label = core._target_label(record, sample_target)
+        base_probability = _nn_base_probability(
+            record,
+            target,
+            use_ml_foundation=use_ml_foundation,
+        )
+        if target_label is None or base_probability is None:
+            continue
+        numeric, categorical = _nn_feature_values(
+            record,
+            target,
+            knobs=selected,
+            include_ml_foundation=use_ml_foundation,
+        )
+        samples.append(
+            {
+                "record_id": item["record_id"],
+                "fixture_id": int(item["fixture_id"]),
+                "timestamp": item["timestamp"],
+                "label": int(target_label),
+                "base_probability": float(base_probability),
+                "quality_weight": core._target_quality_weight(record, sample_target),
+                "numeric": numeric,
+                "categorical": categorical,
+            }
+        )
+    return samples
 
 
 def _nn_label_field(target: str) -> str:
@@ -649,6 +734,9 @@ def train_shadow_nn_model(
     config: Optional[core.ShadowMLConfig] = None,
     knobs: Optional[ShadowNNTrainingKnobs] = None,
     now: Any = None,
+    *,
+    static_predictions_path: Optional[str] = None,
+    rolling_predictions_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Train next15, to90, and shadow publish heads from joined observations."""
 
@@ -656,7 +744,14 @@ def train_shadow_nn_model(
     if not isinstance(selected_config, core.ShadowMLConfig):
         raise TypeError("config must be ShadowMLConfig or None")
     selected_knobs = knobs or ShadowNNTrainingKnobs()
-    materialized = list(records)
+    from .ml_foundation import enrich_records_with_ml_foundation
+
+    raw_records = list(records)
+    materialized = enrich_records_with_ml_foundation(
+        raw_records,
+        static_predictions_path=static_predictions_path,
+        rolling_predictions_path=rolling_predictions_path,
+    )
     summary = core.summarize_training_data(materialized)
     training_contract = core._as_mapping(summary.get("training_contract"))
     eligible = core._materialize_eligible(
@@ -705,6 +800,16 @@ def train_shadow_nn_model(
         ),
         "shadow_only": True,
         "production_applied": False,
+        "foundation": {
+            "mode": "bot_plus_ml",
+            "residual_base_preference": [
+                "rolling_primary",
+                "rolling",
+                "static",
+                "bot_pre_ml",
+            ],
+            "keeps_bot_pre_ml_features": True,
+        },
     }
     model_seed = hashlib.sha256(core._canonical_bytes(artifact)).hexdigest()[:20]
     artifact["model_id"] = f"shadow_ml_nn:{NN_ALGORITHM_VERSION}:{model_seed}"
@@ -756,6 +861,7 @@ def predict_shadow_nn(
     except (TypeError, ValueError):
         probability_epsilon = core.ShadowMLConfig().probability_epsilon
 
+    use_ml_foundation = _uses_ml_foundation(artifact)
     target_predictions: Dict[str, Any] = {}
     successful = 0
     trained_targets = 0
@@ -763,8 +869,16 @@ def predict_shadow_nn(
         target_artifact = core._as_mapping(
             core._as_mapping(artifact.get("targets")).get(target)
         )
-        numeric, categorical = _nn_feature_values(observation, target)
-        base_probability = _nn_base_probability(observation, target)
+        numeric, categorical = _nn_feature_values(
+            observation,
+            target,
+            include_ml_foundation=use_ml_foundation,
+        )
+        base_probability = _nn_base_probability(
+            observation,
+            target,
+            use_ml_foundation=use_ml_foundation,
+        )
         if not bool(target_artifact.get("trained")):
             target_predictions[target] = {
                 "status": "not_trained",
