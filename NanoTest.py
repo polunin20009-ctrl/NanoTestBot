@@ -20731,11 +20731,14 @@ def _shadow_rolling_artifact_is_safe(artifact: Mapping[str, Any]) -> bool:
 
 
 def _shadow_nn_artifact_is_safe(artifact: Mapping[str, Any]) -> bool:
+    from shadow_ml import NN_FEATURE_PROFILE_LEGACY
+
+    profile = str(artifact.get("feature_profile") or "")
     if (
         not isinstance(artifact, Mapping)
         or artifact.get("artifact_type") != NN_ARTIFACT_TYPE
         or artifact.get("artifact_role") != NN_ARTIFACT_ROLE
-        or artifact.get("feature_profile") != NN_FEATURE_PROFILE
+        or profile not in {NN_FEATURE_PROFILE, NN_FEATURE_PROFILE_LEGACY}
         or bool(artifact.get("production_applied", False))
     ):
         return False
