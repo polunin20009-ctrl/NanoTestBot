@@ -163,10 +163,10 @@ def test_publish_feature_budget_is_capped_deterministically() -> None:
         max_publish_extra_categorical=4,
     )
     first_numeric, first_categorical = _publish_feature_values(
-        observation, knobs=knobs
+        observation, knobs=knobs, include_ml_foundation=False
     )
     second_numeric, second_categorical = _publish_feature_values(
-        observation, knobs=knobs
+        observation, knobs=knobs, include_ml_foundation=False
     )
     base_numeric, base_categorical = core._feature_values(observation)
     extra_numeric = sorted(

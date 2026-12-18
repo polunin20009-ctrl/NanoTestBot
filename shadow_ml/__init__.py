@@ -34,9 +34,16 @@ from .nn_model import (
     NN_ARTIFACT_ROLE,
     NN_ARTIFACT_TYPE,
     NN_FEATURE_PROFILE,
+    NN_FEATURE_PROFILE_LEGACY,
     ShadowNNTrainingKnobs,
     predict_shadow_nn,
     train_shadow_nn_model,
+)
+from .ml_foundation import (
+    ML_FOUNDATION_KEY,
+    attach_live_ml_predictions,
+    enrich_records_with_ml_foundation,
+    ml_foundation_probability,
 )
 from .nn_policy import (
     POLICY_ALGORITHM_VERSION,
@@ -81,9 +88,14 @@ __all__ = [
     "NN_ARTIFACT_ROLE",
     "NN_ARTIFACT_TYPE",
     "NN_FEATURE_PROFILE",
+    "NN_FEATURE_PROFILE_LEGACY",
     "ShadowNNTrainingKnobs",
     "predict_shadow_nn",
     "train_shadow_nn_model",
+    "ML_FOUNDATION_KEY",
+    "attach_live_ml_predictions",
+    "enrich_records_with_ml_foundation",
+    "ml_foundation_probability",
     "POLICY_ALGORITHM_VERSION",
     "POLICY_ARTIFACT_ROLE",
     "POLICY_ARTIFACT_TYPE",

@@ -20731,11 +20731,14 @@ def _shadow_rolling_artifact_is_safe(artifact: Mapping[str, Any]) -> bool:
 
 
 def _shadow_nn_artifact_is_safe(artifact: Mapping[str, Any]) -> bool:
+    from shadow_ml import NN_FEATURE_PROFILE_LEGACY
+
+    profile = str(artifact.get("feature_profile") or "")
     if (
         not isinstance(artifact, Mapping)
         or artifact.get("artifact_type") != NN_ARTIFACT_TYPE
         or artifact.get("artifact_role") != NN_ARTIFACT_ROLE
-        or artifact.get("feature_profile") != NN_FEATURE_PROFILE
+        or profile not in {NN_FEATURE_PROFILE, NN_FEATURE_PROFILE_LEGACY}
         or bool(artifact.get("production_applied", False))
     ):
         return False
@@ -21922,7 +21925,40 @@ def predict_and_append_shadow_nn_ml(
         artifact = load_shadow_nn_model_cached()
         if not artifact:
             return False
-        prediction = predict_shadow_nn(artifact, observation)
+        from shadow_ml.ml_foundation import attach_live_ml_predictions
+
+        static_prediction = None
+        rolling_prediction = None
+        if ENABLE_SHADOW_ML:
+            static_artifact = load_shadow_ml_model_cached()
+            if static_artifact:
+                try:
+                    static_prediction = predict_shadow(static_artifact, observation)
+                except Exception:
+                    logger.exception(
+                        "[SHADOW_NN_ML_FOUNDATION] static_predict_failed "
+                        "observation_id=%s",
+                        observation_id,
+                    )
+        if ENABLE_SHADOW_ML_ROLLING_CHALLENGER:
+            rolling_artifact = load_shadow_rolling_model_cached()
+            if rolling_artifact:
+                try:
+                    rolling_prediction = predict_shadow_rolling(
+                        rolling_artifact, observation
+                    )
+                except Exception:
+                    logger.exception(
+                        "[SHADOW_NN_ML_FOUNDATION] rolling_predict_failed "
+                        "observation_id=%s",
+                        observation_id,
+                    )
+        observation_for_nn = attach_live_ml_predictions(
+            observation,
+            static_prediction=static_prediction,
+            rolling_prediction=rolling_prediction,
+        )
+        prediction = predict_shadow_nn(artifact, observation_for_nn)
         if (
             str(prediction.get("status") or "") == "invalid_observation"
             and str(prediction.get("reason") or "")
@@ -21946,7 +21982,9 @@ def predict_and_append_shadow_nn_ml(
         record = {
             "record_type": "shadow_ml_nn_prediction",
             "artifact_role": NN_ARTIFACT_ROLE,
-            "feature_profile": NN_FEATURE_PROFILE,
+            "feature_profile": str(
+                artifact.get("feature_profile") or NN_FEATURE_PROFILE
+            ),
             "prediction_key": f"nn_prediction:{observation_id}:{model_id}",
             "observation_id": observation_id,
             "fixture_id": _safe_int(observation.get("fixture_id"), 0),
