@@ -6,6 +6,9 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from wide_research import FEATURE_SCHEMA_VERSION, Clause, RuleManifest
+from wide_research.prob_threshold_calibration import (
+    ProbThresholdCalibrationPolicy,
+)
 from wide_research.automatic_champion import (
     AutomaticChampionController,
     AutomaticChampionLayer,
@@ -133,7 +136,14 @@ def _permissive_policy() -> AutomaticChampionPolicy:
         degraded_duel_look=4,
         degraded_duel_min_resolved=4,
         degraded_duel_min_span_days=1.0,
+        publication_min_resolved=4,
     )
+
+
+def _test_floor_policy() -> ProbThresholdCalibrationPolicy:
+    # Cap the floor so a wide champion cannot drop its weaker published band
+    # and collapse the publication duel into a tie.
+    return ProbThresholdCalibrationPolicy(min_resolved=4, max_threshold=86.0)
 
 
 def test_mature_paused_discovery_rule_is_nominated_across_profiles(
@@ -514,7 +524,7 @@ def test_default_policy_promotes_only_after_full_prospective_gates(
     tmp_path,
 ) -> None:
     baseline = _spec("baseline", 0.0)
-    challenger = _spec("challenger", 80.0)
+    challenger = _spec("challenger", 90.0)
     specs = (baseline, challenger)
     families = {"baseline": "baseline", "challenger": "challenger"}
     store = _store(tmp_path)
@@ -526,12 +536,13 @@ def test_default_policy_promotes_only_after_full_prospective_gates(
         families=families,
         baseline_portfolio_id="baseline",
         production_enabled=True,
+        prob_threshold_policy=_test_floor_policy(),
     )
     controller.reconcile(now_utc=started.isoformat())
 
     for day in range(20):
         for slot, (probability, won) in enumerate(
-            ((90.0, True),) * 10 + ((50.0, False),) * 2
+            ((92.0, True),) * 10 + ((86.0, False),) * 2
         ):
             observed = started + timedelta(
                 days=day + 1,
@@ -557,6 +568,7 @@ def test_default_policy_promotes_only_after_full_prospective_gates(
 
     assert challenger_row["metrics"]["resolved"] == 200
     assert challenger_row["metrics"]["hit_rate"] == 1.0
+    assert challenger_row["publication_metrics"]["hit_rate"] == 1.0
     assert challenger_row["eligible"] is True
     assert result["switched"] is True
     assert result["active_portfolio_id"] == "challenger"
@@ -582,7 +594,7 @@ def test_default_policy_uses_relative_margin_without_absolute_hit_rate(
     expected_reason: str | None,
 ) -> None:
     baseline = _spec("baseline", 0.0)
-    challenger = _spec("challenger", 80.0)
+    challenger = _spec("challenger", 90.0)
     specs = (baseline, challenger)
     families = {"baseline": "baseline", "challenger": "challenger"}
     store = _store(tmp_path)
@@ -602,6 +614,7 @@ def test_default_policy_uses_relative_margin_without_absolute_hit_rate(
         baseline_portfolio_id="baseline",
         production_enabled=True,
         policy=policy,
+        prob_threshold_policy=_test_floor_policy(),
     )
     controller.reconcile(now_utc=started.isoformat())
 
@@ -609,7 +622,7 @@ def test_default_policy_uses_relative_margin_without_absolute_hit_rate(
         observed = started + timedelta(minutes=index)
         snapshot = _snapshot(
             2000 + index,
-            90.0,
+            92.0,
             observed,
             league_id=1,
         )
@@ -624,7 +637,7 @@ def test_default_policy_uses_relative_margin_without_absolute_hit_rate(
         observed = started + timedelta(minutes=240 + index)
         baseline_only = _snapshot(
             3000 + index,
-            50.0,
+            86.0,
             observed,
             league_id=1,
         )
@@ -656,6 +669,7 @@ def test_default_policy_uses_relative_margin_without_absolute_hit_rate(
     assert challenger_row["metrics"]["hit_rate"] == (
         challenger_wins / 200
     )
+    assert challenger_row["publication_metrics"]["resolved"] == 200
     assert challenger_row["metrics"]["trigger_days"] >= 1
     assert challenger_row["metrics"]["leagues"] == 1
     assert challenger_row["metrics"]["span_days"] < 1.0
@@ -1071,6 +1085,7 @@ def test_staged_production_mode_change_reauthorizes_pointer(tmp_path) -> None:
         "automatic_champion_v2",
         "automatic_champion_v3",
         "automatic_champion_v4",
+        "automatic_champion_v5",
     ),
 )
 def test_supported_policy_migrates_without_resetting_active_champion(
@@ -1115,7 +1130,7 @@ def test_degraded_champion_uses_trailing_duel_window_to_switch(tmp_path) -> None
     """A degraded champion can be replaced on the newest 120-look, not 200."""
 
     baseline = _spec("baseline", 0.0)
-    challenger = _spec("challenger", 80.0)
+    challenger = _spec("challenger", 90.0)
     specs = (baseline, challenger)
     families = {"baseline": "baseline", "challenger": "challenger"}
     store = _store(tmp_path)
@@ -1127,6 +1142,7 @@ def test_degraded_champion_uses_trailing_duel_window_to_switch(tmp_path) -> None
         families=families,
         baseline_portfolio_id="baseline",
         production_enabled=True,
+        prob_threshold_policy=_test_floor_policy(),
     )
     controller.reconcile(now_utc=started.isoformat())
 
@@ -1134,10 +1150,10 @@ def test_degraded_champion_uses_trailing_duel_window_to_switch(tmp_path) -> None
     # champion tail. Challenger keeps winning the same fixtures by threshold.
     for index in range(180):
         observed = started + timedelta(hours=index)
-        # First 140: both mostly win via high probability.
-        # Last 40: low probability so only the high-threshold challenger wins,
+        # First 140: both win via high probability.
+        # Last 40: weaker published band so only the wide champion matches,
         # which also drives the champion recent-40 below 80%.
-        probability = 90.0 if index < 140 else 50.0
+        probability = 92.0 if index < 140 else 86.0
         snapshot = _snapshot(
             5000 + index,
             probability,
@@ -1149,7 +1165,7 @@ def test_degraded_champion_uses_trailing_duel_window_to_switch(tmp_path) -> None
             layer,
             snapshot,
             observed,
-            won=probability >= 80.0,
+            won=probability >= 90.0,
         )
 
     blocked = controller.reconcile(
@@ -1173,6 +1189,7 @@ def test_degraded_champion_uses_trailing_duel_window_to_switch(tmp_path) -> None
     assert blocked_challenger["metrics"]["resolved"] == 120
     assert blocked_challenger["metrics"]["trailing_look"] == 120
     assert blocked_challenger["champion_metrics"]["resolved"] == 120
+    assert blocked_challenger["publication_metrics"]["resolved"] >= 40
     # On the trailing 120 look the challenger is ahead enough to clear +2pp.
     assert blocked_challenger["hit_rate_advantage"] >= 0.02
     assert blocked_challenger["eligible"] is True
@@ -1236,3 +1253,99 @@ def _mapping_tracks(payload: dict) -> dict:
     tracks = payload.get("tracks") or {}
     bot = tracks.get("bot") or {}
     return bot
+
+
+def test_wider_raw_combination_cannot_take_throne_without_publication_lcb(
+    tmp_path,
+) -> None:
+    baseline = _spec("baseline", 90.0)
+    challenger = _spec("challenger", 0.0)
+    specs = (baseline, challenger)
+    families = {"baseline": "baseline", "challenger": "challenger"}
+    store = _store(tmp_path)
+    layer = AutomaticChampionLayer(store, specs, families=families)
+    started = datetime.now(UTC) + timedelta(seconds=1)
+    controller = AutomaticChampionController(
+        store,
+        specs,
+        families=families,
+        baseline_portfolio_id="baseline",
+        production_enabled=True,
+        policy=_permissive_policy(),
+        prob_threshold_policy=_test_floor_policy(),
+    )
+    controller.reconcile(now_utc=started.isoformat())
+
+    # Champion publishes only the strong band. Challenger also matches a weaker
+    # band, so its raw combination can look busy while channel quality is worse.
+    for index in range(8):
+        observed = started + timedelta(days=index + 1)
+        strong = _snapshot(800 + index, 92.0, observed, league_id=1)
+        layer.process_snapshot(strong)
+        _resolve(layer, strong, observed, won=True)
+        weak = _snapshot(
+            900 + index,
+            86.0,
+            observed + timedelta(hours=1),
+            league_id=2,
+        )
+        layer.process_snapshot(weak)
+        _resolve(layer, weak, observed + timedelta(hours=1), won=False)
+
+    result = controller.reconcile(
+        now_utc=(started + timedelta(days=10)).isoformat()
+    )
+    challenger_row = next(
+        row
+        for row in result["evaluations"]
+        if row["portfolio_id"] == "challenger"
+    )
+    assert result["switched"] is False
+    assert result["active_portfolio_id"] == "baseline"
+    assert "publication_lcb_not_higher" in challenger_row["reasons"]
+
+
+def test_proven_publication_challenger_switches_and_starts_on_lcb_floor(
+    tmp_path,
+) -> None:
+    baseline = _spec("baseline", 0.0)
+    challenger = _spec("challenger", 90.0)
+    specs = (baseline, challenger)
+    families = {"baseline": "baseline", "challenger": "challenger"}
+    store = _store(tmp_path)
+    layer = AutomaticChampionLayer(store, specs, families=families)
+    started = datetime.now(UTC) + timedelta(seconds=1)
+    controller = AutomaticChampionController(
+        store,
+        specs,
+        families=families,
+        baseline_portfolio_id="baseline",
+        production_enabled=True,
+        policy=_permissive_policy(),
+        prob_threshold_policy=_test_floor_policy(),
+    )
+    controller.reconcile(now_utc=started.isoformat())
+
+    for index in range(8):
+        observed = started + timedelta(days=index + 1)
+        strong = _snapshot(1000 + index, 92.0, observed, league_id=1)
+        layer.process_snapshot(strong)
+        _resolve(layer, strong, observed, won=True)
+        weak = _snapshot(
+            1100 + index,
+            86.0,
+            observed + timedelta(hours=1),
+            league_id=2,
+        )
+        layer.process_snapshot(weak)
+        _resolve(layer, weak, observed + timedelta(hours=1), won=False)
+
+    result = controller.reconcile(
+        now_utc=(started + timedelta(days=10)).isoformat()
+    )
+    assert result["switched"] is True
+    assert result["active_portfolio_id"] == "challenger"
+    calibration = result["prob_threshold_calibration"]
+    if calibration.get("lcb_selected_threshold") is not None:
+        assert calibration["publish_floor"] == calibration["lcb_selected_threshold"]
+    assert calibration["selection_reason"] == "champion_switch_publication_floor"
