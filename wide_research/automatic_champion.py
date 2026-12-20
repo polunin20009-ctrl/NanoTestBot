@@ -35,6 +35,7 @@ from .prob_threshold_calibration import (
     calibration_summary_row,
     extract_bot_prob_to90,
     extract_rolling_ml_prob_to90,
+    hit_rate_lcb,
     normalize_trigger_calibration_inputs,
     publication_track_calibration,
     slim_dual_calibration_for_cache,
@@ -44,7 +45,7 @@ from .schema import canonical_hash
 from .store import WideResearchStore
 
 
-AUTOMATIC_CHAMPION_POLICY_VERSION = "automatic_champion_v5"
+AUTOMATIC_CHAMPION_POLICY_VERSION = "automatic_champion_v6"
 AUTOMATIC_CHAMPION_POINTER = "automatic_publication_champion"
 AUTOMATIC_CHAMPION_REPORT_SCHEMA_VERSION = 1
 DISCOVERY_NOMINATION_PREFIX = "discovery-ready-"
@@ -56,6 +57,7 @@ _AUTOMATIC_CHAMPION_POLICY_MIGRATIONS = frozenset(
         "automatic_champion_v2",
         "automatic_champion_v3",
         "automatic_champion_v4",
+        "automatic_champion_v5",
     }
 )
 
@@ -118,6 +120,8 @@ class AutomaticChampionPolicy:
     # Keep the ordinary calendar floor; acceleration comes from the trailing
     # 120-look sample gate, not from shortening tenure.
     degraded_duel_min_span_days: float = 10.0
+    # Channel-signal sample required before a publication LCB duel can switch.
+    publication_min_resolved: int = 40
 
     def __post_init__(self) -> None:
         probabilities = (
@@ -152,9 +156,14 @@ class AutomaticChampionPolicy:
             self.degradation_window,
             self.degraded_duel_look,
             self.degraded_duel_min_resolved,
+            self.publication_min_resolved,
         )
         if any(type(value) is not int or value <= 0 for value in counts):
             raise ValueError("automatic champion counts must be positive integers")
+        if self.publication_min_resolved > self.min_resolved:
+            raise ValueError(
+                "publication min_resolved cannot exceed the ordinary gate"
+            )
         if self.degraded_duel_min_resolved > self.degraded_duel_look:
             raise ValueError(
                 "degraded duel min_resolved cannot exceed degraded duel look"
@@ -692,6 +701,7 @@ class AutomaticChampionController:
         production_enabled: bool = False,
         policy: AutomaticChampionPolicy = AutomaticChampionPolicy(),
         pointer_name: str = AUTOMATIC_CHAMPION_POINTER,
+        prob_threshold_policy: Optional[ProbThresholdCalibrationPolicy] = None,
     ) -> None:
         normalized = tuple(specs)
         self.store = store
@@ -733,7 +743,11 @@ class AutomaticChampionController:
         self.catalog_hash = canonical_hash(self.catalog)
         # Kept off the champion policy hash on purpose: recalibrating the
         # publication probability floor must not invalidate the pointer CAS.
-        self.prob_threshold_policy = ProbThresholdCalibrationPolicy()
+        self.prob_threshold_policy = (
+            prob_threshold_policy
+            if prob_threshold_policy is not None
+            else ProbThresholdCalibrationPolicy()
+        )
         self._prob_threshold_calibrations_by_rule: dict[str, dict[str, Any]] = (
             self._load_prob_threshold_calibrations_by_rule_from_report()
         )
@@ -935,7 +949,7 @@ class AutomaticChampionController:
                 else None
             ),
             decision={
-                "reason": "selector_policy_v5_activated",
+                "reason": "selector_policy_v6_activated",
                 "previous_policy_hash": payload.get("policy_hash"),
                 "policy_hash": self.policy_hash,
             },
@@ -1233,6 +1247,81 @@ class AutomaticChampionController:
             for rule_id, payload in calibrated_by_rule.items()
         }
 
+    def _snap_active_publication_floor_to_lcb(self, rule_id: str) -> None:
+        """Start a newly crowned champion on its trustworthy LCB floor."""
+
+        calibration = dict(
+            self._prob_threshold_calibrations_by_rule.get(str(rule_id)) or {}
+        )
+        if not calibration:
+            return
+        tracks = dict(_mapping(calibration.get("tracks")))
+        track = dict(
+            _mapping(tracks.get("bot"))
+            or publication_track_calibration(calibration)
+            or {}
+        )
+        if not track:
+            return
+        if not bool(track.get("active")):
+            track["selection_reason"] = "champion_switch_publication_floor"
+            track["checksum"] = canonical_hash(
+                {key: value for key, value in track.items() if key != "checksum"}
+            )
+            if tracks:
+                tracks["bot"] = track
+                calibration["tracks"] = tracks
+            calibration["selection_reason"] = "champion_switch_publication_floor"
+            calibration["checksum"] = canonical_hash(
+                {
+                    key: value
+                    for key, value in calibration.items()
+                    if key != "checksum"
+                }
+            )
+            self._prob_threshold_calibrations_by_rule[str(rule_id)] = calibration
+            self._prob_threshold_calibration = dict(calibration)
+            return
+        try:
+            lcb_floor = float(track.get("lcb_selected_threshold"))
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(lcb_floor):
+            return
+        lcb_selected = track.get("lcb_selected") or track.get("selected")
+        track["publish_floor"] = lcb_floor
+        track["selected_threshold"] = lcb_floor
+        if isinstance(lcb_selected, Mapping):
+            track["selected"] = dict(lcb_selected)
+            track["lcb_selected"] = dict(lcb_selected)
+        track["selection_reason"] = "champion_switch_publication_floor"
+        relief = dict(_mapping(track.get("drought_relief")))
+        relief["publish_floor"] = lcb_floor
+        relief["applied"] = False
+        relief["reason"] = "champion_switch_publication_floor"
+        track["drought_relief"] = relief
+        track["checksum"] = canonical_hash(
+            {key: value for key, value in track.items() if key != "checksum"}
+        )
+        if tracks:
+            tracks["bot"] = track
+            calibration["tracks"] = tracks
+        calibration["publish_floor"] = lcb_floor
+        calibration["selected_threshold"] = lcb_floor
+        calibration["selected"] = track.get("selected")
+        calibration["lcb_selected_threshold"] = lcb_floor
+        calibration["selection_reason"] = "champion_switch_publication_floor"
+        calibration["drought_relief"] = relief
+        calibration["checksum"] = canonical_hash(
+            {
+                key: value
+                for key, value in calibration.items()
+                if key != "checksum"
+            }
+        )
+        self._prob_threshold_calibrations_by_rule[str(rule_id)] = calibration
+        self._prob_threshold_calibration = dict(calibration)
+
     def _refresh_production_mode(
         self,
         pointer: Mapping[str, Any],
@@ -1276,6 +1365,36 @@ class AutomaticChampionController:
             updated_at_utc=now_text,
         )
 
+    def _publication_gate(
+        self, rule_id: str
+    ) -> tuple[bool, Optional[float]]:
+        """Return whether publication evidence is ready and its LCB floor.
+
+        An inactive floor means calibration found no extra probability cut
+        better than the combination itself. Those channel signals still count.
+        """
+
+        calibration = self._prob_threshold_calibrations_by_rule.get(str(rule_id))
+        if not calibration:
+            return False, None
+        track = publication_track_calibration(calibration) or _mapping(calibration)
+        if not track:
+            return False, None
+        if not bool(track.get("active")):
+            baseline = _mapping(track.get("baseline"))
+            ready = bool(baseline.get("resolved") or track.get("sample_count_with_prob"))
+            return ready, None
+        raw = track.get("lcb_selected_threshold")
+        if raw is None:
+            raw = track.get("selected_threshold")
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return False, None
+        if not math.isfinite(value):
+            return False, None
+        return True, value
+
     def _metrics(
         self,
         phase_id: str,
@@ -1283,6 +1402,7 @@ class AutomaticChampionController:
         starts_at: datetime,
         trailing_resolved: Optional[int] = None,
         duel_mode: str = "standard",
+        publication_floor: Optional[float] = None,
     ) -> dict[str, Any]:
         rows = []
         pending = 0
@@ -1297,6 +1417,14 @@ class AutomaticChampionController:
             if status not in {"win", "loss", "invalid"}:
                 pending += 1
                 continue
+            if publication_floor is not None:
+                payload = dict(_mapping(row.get("input")))
+                probability = extract_bot_prob_to90(payload)
+                if (
+                    probability is None
+                    or probability + 1e-12 < float(publication_floor)
+                ):
+                    continue
             rows.append((triggered, row, status))
         rows.sort(
             key=lambda item: (
@@ -1313,6 +1441,9 @@ class AutomaticChampionController:
             rows = rows[-int(trailing_resolved) :]
         wins = sum(status == "win" for _triggered, _row, status in rows)
         losses = len(rows) - wins
+        publication_lcb = (
+            hit_rate_lcb(wins, len(rows)) if rows else None
+        )
         times = [triggered for triggered, _row, _status in rows]
         span_days = (
             max(0.0, (times[-1] - times[0]).total_seconds() / 86400.0)
@@ -1337,6 +1468,12 @@ class AutomaticChampionController:
             "resolved": len(rows),
             "pending": pending,
             "hit_rate": wins / len(rows) if rows else None,
+            "publication_lcb": publication_lcb,
+            "publication_floor": (
+                float(publication_floor)
+                if publication_floor is not None
+                else None
+            ),
             "span_days": span_days,
             "trigger_days": len(trigger_days),
             "leagues": len(leagues),
@@ -1471,6 +1608,17 @@ class AutomaticChampionController:
         duel_trailing = (
             self.policy.degraded_duel_look if champion_degraded else None
         )
+        publication_min_resolved = int(self.policy.publication_min_resolved)
+        if (
+            active_rule_id
+            and active_phase_id
+            and not contract_reasons
+        ):
+            self._calibrate_all_candidate_prob_thresholds(
+                active_rule_id=active_rule_id,
+                active_phase_id=active_phase_id,
+                now=now,
+            )
 
         evaluations: list[dict[str, Any]] = []
         for spec in self.specs:
@@ -1506,11 +1654,27 @@ class AutomaticChampionController:
                 metrics["elapsed_days"] = max(
                     0.0, (now - comparison_start).total_seconds() / 86400.0
                 )
+            publication_ready, publication_floor = self._publication_gate(
+                spec.rule_id
+            )
+            publication_metrics = self._metrics(
+                str(phase["phase_id"]),
+                starts_at=comparison_start,
+                trailing_resolved=duel_trailing,
+                duel_mode=duel_mode,
+                publication_floor=publication_floor,
+            )
+            publication_metrics["elapsed_days"] = max(
+                0.0, (now - comparison_start).total_seconds() / 86400.0
+            )
             row = {
                 "rule_id": spec.rule_id,
                 "portfolio_id": spec.portfolio_id,
                 "family_id": self.families[spec.rule_id],
                 "metrics": metrics,
+                "publication_metrics": publication_metrics,
+                "publication_floor": publication_floor,
+                "publication_ready": publication_ready,
                 "eligible": False,
                 "reasons": [],
                 "duel_mode": duel_mode,
@@ -1532,6 +1696,11 @@ class AutomaticChampionController:
                 reasons.append("candidate_not_competing")
             if self.families[spec.rule_id] == active_family:
                 reasons.append("same_family_as_champion")
+            if not publication_ready:
+                reasons.append("publication_floor_not_ready")
+            if int(publication_metrics.get("resolved") or 0) < publication_min_resolved:
+                reasons.append("insufficient_publication_resolved")
+            champion_ready, active_floor = self._publication_gate(active_rule_id)
             active_metrics = self._metrics(
                 active_phase_id,
                 starts_at=comparison_start,
@@ -1541,27 +1710,59 @@ class AutomaticChampionController:
             active_metrics["elapsed_days"] = max(
                 0.0, (now - comparison_start).total_seconds() / 86400.0
             )
+            active_publication_metrics = self._metrics(
+                active_phase_id,
+                starts_at=comparison_start,
+                trailing_resolved=duel_trailing,
+                duel_mode=duel_mode,
+                publication_floor=active_floor,
+            )
+            active_publication_metrics["elapsed_days"] = active_metrics[
+                "elapsed_days"
+            ]
             probability = superiority_probability(
-                _mapping(metrics["posterior"]),
-                _mapping(active_metrics["posterior"]),
+                _mapping(publication_metrics["posterior"]),
+                _mapping(active_publication_metrics["posterior"]),
                 margin=self.policy.superiority_margin,
             )
             point_advantage = (
-                float(metrics.get("hit_rate") or 0.0)
-                - float(active_metrics.get("hit_rate") or 0.0)
+                float(publication_metrics.get("hit_rate") or 0.0)
+                - float(active_publication_metrics.get("hit_rate") or 0.0)
             )
-            if int(active_metrics["resolved"]) < duel_min_resolved:
-                reasons.append("champion_comparison_insufficient_resolved")
+            challenger_lcb = publication_metrics.get("publication_lcb")
+            champion_lcb = active_publication_metrics.get("publication_lcb")
+            if not champion_ready:
+                reasons.append("champion_publication_floor_not_ready")
+            if int(active_publication_metrics.get("resolved") or 0) < (
+                publication_min_resolved
+            ):
+                reasons.append("champion_publication_comparison_insufficient")
             if point_advantage < self.policy.superiority_margin:
                 reasons.append("hit_rate_margin_below_gate")
+            if (
+                challenger_lcb is None
+                or champion_lcb is None
+                or float(challenger_lcb) <= float(champion_lcb) + 1e-15
+            ):
+                reasons.append("publication_lcb_not_higher")
             row.update(
                 {
                     "champion_metrics": active_metrics,
+                    "champion_publication_metrics": active_publication_metrics,
                     "hit_rate_advantage": point_advantage,
+                    "publication_lcb_advantage": (
+                        None
+                        if challenger_lcb is None or champion_lcb is None
+                        else float(challenger_lcb) - float(champion_lcb)
+                    ),
                     "posterior_mean_advantage": (
-                        float(_mapping(metrics["posterior"])["mean"])
+                        float(
+                            _mapping(publication_metrics["posterior"])["mean"]
+                        )
                         - float(
-                            _mapping(active_metrics["posterior"])["mean"]
+                            _mapping(active_publication_metrics["posterior"])[
+                                "mean"
+                            ]
                         )
                     ),
                     "superiority_probability": probability,
@@ -1581,20 +1782,21 @@ class AutomaticChampionController:
                 continue
             family = str(row.get("family_id") or "")
             current = representatives.get(family)
+            publication = _mapping(row.get("publication_metrics"))
             score = (
-                float(_mapping(_mapping(row["metrics"]).get("posterior")).get("lower") or 0.0),
-                int(_mapping(row["metrics"]).get("resolved") or 0),
+                float(publication.get("publication_lcb") or 0.0),
+                float(publication.get("hit_rate") or 0.0),
+                int(publication.get("resolved") or 0),
                 str(row.get("rule_id") or ""),
+            )
+            current_publication = _mapping(
+                current.get("publication_metrics") if current else None
             )
             current_score = (
                 (
-                    float(
-                        _mapping(
-                            _mapping(current["metrics"]).get("posterior")
-                        ).get("lower")
-                        or 0.0
-                    ),
-                    int(_mapping(current["metrics"]).get("resolved") or 0),
+                    float(current_publication.get("publication_lcb") or 0.0),
+                    float(current_publication.get("hit_rate") or 0.0),
+                    int(current_publication.get("resolved") or 0),
                     str(current.get("rule_id") or ""),
                 )
                 if current is not None
@@ -1609,7 +1811,10 @@ class AutomaticChampionController:
         eligible.sort(
             key=lambda row: (
                 -float(
-                    _mapping(_mapping(row["metrics"])["posterior"])["lower"]
+                    _mapping(row.get("publication_metrics")).get(
+                        "publication_lcb"
+                    )
+                    or 0.0
                 ),
                 -float(row.get("superiority_probability") or 0.0),
                 -int(_mapping(row["metrics"]).get("resolved") or 0),
@@ -1657,6 +1862,9 @@ class AutomaticChampionController:
                 ).get("starts_at_utc"),
                 "hit_rate_advantage": recommended.get(
                     "hit_rate_advantage"
+                ),
+                "publication_lcb_advantage": recommended.get(
+                    "publication_lcb_advantage"
                 ),
                 "posterior_mean_advantage": recommended.get(
                     "posterior_mean_advantage"
@@ -1790,6 +1998,14 @@ class AutomaticChampionController:
                 "phase_id": current_phase_id or None,
             }
             self._prob_threshold_calibration = dict(prob_threshold_calibration)
+            prob_threshold_calibrations_by_rule = dict(
+                self._prob_threshold_calibrations_by_rule
+            )
+
+        if switched and current_active_rule_id:
+            self._snap_active_publication_floor_to_lcb(current_active_rule_id)
+            if self._prob_threshold_calibration:
+                prob_threshold_calibration = dict(self._prob_threshold_calibration)
             prob_threshold_calibrations_by_rule = dict(
                 self._prob_threshold_calibrations_by_rule
             )
