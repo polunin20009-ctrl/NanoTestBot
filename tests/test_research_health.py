@@ -111,7 +111,7 @@ def test_pool_reports_46_of_64_and_rejected_candidates():
         "not_admitted": 1,
     }
     check = _by_id(evaluate_health(snapshot, NOW), "pools.rare_precision_shadow")
-    assert check["level"] == "warning"
+    assert check["level"] == "ok"
     assert check["metrics"]["occupancy_fraction"] == pytest.approx(46 / 64)
     assert check["metrics"]["not_admitted"] == 1
 
@@ -129,18 +129,19 @@ def test_full_pool_without_rejections_is_healthy_bounded_steady_state():
     assert check["metrics"]["occupancy_fraction"] == 1.0
 
 
-def test_pool_alerts_are_driven_by_rejections_or_exceeded_capacity():
+def test_bounded_pool_rejections_are_normal_lifecycle():
     snapshot = _base_snapshot()
     pool = snapshot["pools"]["profiles"]["rare_precision_shadow"]
     pool.update({"occupied": 64, "capacity": 64, "not_admitted": 1})
     assert _by_id(evaluate_health(snapshot, NOW), "pools.rare_precision_shadow")[
         "level"
-    ] == "warning"
+    ] == "ok"
 
     pool["not_admitted"] = 5
-    assert _by_id(evaluate_health(snapshot, NOW), "pools.rare_precision_shadow")[
-        "level"
-    ] == "critical"
+    check = _by_id(evaluate_health(snapshot, NOW), "pools.rare_precision_shadow")
+    assert check["level"] == "ok"
+    assert check["metrics"]["not_admitted"] == 5
+    assert evaluate_health(snapshot, NOW)["overall"] == "ok"
 
     pool.update({"occupied": 65, "not_admitted": 0})
     check = _by_id(evaluate_health(snapshot, NOW), "pools.rare_precision_shadow")

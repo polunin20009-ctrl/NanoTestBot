@@ -41,8 +41,9 @@ class HealthPolicy:
     discovery_grace_seconds: int = 3_600
     discovery_max_runtime_seconds: int = 10_800
     # Kept in the serialized policy for backwards-compatible telemetry.  A
-    # bounded portfolio is expected to fill, so occupancy fractions alone do
-    # not determine severity; actual admission failures do.
+    # bounded portfolio is expected to fill, and a discovery may leave extra
+    # candidates outside that bound.  Occupancy and admission shortfalls do
+    # not determine severity; invalid or over-capacity counters do.
     pool_warning_fraction: float = 0.70
     pool_critical_fraction: float = 0.95
     pool_critical_not_admitted: int = 5
@@ -370,24 +371,6 @@ def _pool_checks(payload: Mapping[str, Any], policy: HealthPolicy) -> list[dict[
                     metrics=metrics,
                 )
             )
-        elif not_admitted >= policy.pool_critical_not_admitted:
-            checks.append(
-                _check(
-                    check_id,
-                    "critical",
-                    "Candidate-pool capacity rejected many discovered candidates.",
-                    metrics=metrics,
-                )
-            )
-        elif not_admitted > 0:
-            checks.append(
-                _check(
-                    check_id,
-                    "warning",
-                    "Candidate-pool capacity rejected a discovered candidate.",
-                    metrics=metrics,
-                )
-            )
         elif transition_active:
             checks.append(
                 _check(
@@ -402,7 +385,7 @@ def _pool_checks(payload: Mapping[str, Any], policy: HealthPolicy) -> list[dict[
                 _check(
                     check_id,
                     "ok",
-                    "Candidate pool is at its bounded capacity with no rejected candidates.",
+                    "Candidate pool is at its bounded capacity.",
                     metrics=metrics,
                 )
             )

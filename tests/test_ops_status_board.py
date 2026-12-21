@@ -250,6 +250,73 @@ def test_ops_status_thin_spots_storage_journals_and_allow(tmp_path: Path) -> Non
     assert "Архивы журнала наблюдений" in table
 
 
+def test_ops_status_bounded_pool_rejection_stays_ok(tmp_path: Path) -> None:
+    now = datetime(2026, 12, 21, 20, 0, tzinfo=timezone.utc)
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "observation_history.jsonl").write_text("{}\n", encoding="utf-8")
+    _write(
+        tmp_path / "stats" / "research_health.json",
+        {
+            "overall": "critical",
+            "evaluated_at": "2026-12-21T19:30:00Z",
+            "counts": {"critical": 1, "warning": 0, "ok": 1, "skipped": 0},
+            "checks": [
+                {
+                    "id": "pools.exact_four_shadow",
+                    "level": "critical",
+                    "message": "Candidate-pool capacity rejected many discovered candidates.",
+                    "metrics": {
+                        "occupied": 29,
+                        "capacity": 32,
+                        "effective_capacity": 32,
+                        "capacity_state": "available",
+                        "not_admitted": 6,
+                        "purge_transition_portfolio_deferred": False,
+                    },
+                },
+                {
+                    "id": "runtime.live_feed",
+                    "level": "ok",
+                    "message": "Live fixture feed heartbeat.",
+                    "metrics": {"age_seconds": 12},
+                },
+            ],
+        },
+    )
+    report = evaluate_ops_status(tmp_path, now=now)
+    by_id = {row["id"]: row for row in report["rows"]}
+    assert by_id["research.health"]["status"] == "ok"
+    assert by_id["research.pools.exact_four_shadow"]["status"] == "ok"
+    assert "в порядке" in by_id["research.pools.exact_four_shadow"]["summary"]
+
+    _write(
+        tmp_path / "stats" / "research_health.json",
+        {
+            "overall": "critical",
+            "evaluated_at": "2026-12-21T19:30:00Z",
+            "counts": {"critical": 1, "warning": 0, "ok": 0, "skipped": 0},
+            "checks": [
+                {
+                    "id": "pools.exact_four_shadow",
+                    "level": "critical",
+                    "message": "Candidate-pool counters are invalid.",
+                    "metrics": {
+                        "occupied": 33,
+                        "capacity": 32,
+                        "effective_capacity": 32,
+                        "capacity_state": "over_capacity",
+                        "not_admitted": 0,
+                    },
+                }
+            ],
+        },
+    )
+    broken = evaluate_ops_status(tmp_path, now=now)
+    broken_by_id = {row["id"]: row for row in broken["rows"]}
+    assert broken_by_id["research.health"]["status"] == "fix"
+    assert broken_by_id["research.pools.exact_four_shadow"]["status"] == "fix"
+
+
 def test_ops_status_long_running_discovery_becomes_watch(tmp_path: Path) -> None:
     now = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
     (tmp_path / "data").mkdir()

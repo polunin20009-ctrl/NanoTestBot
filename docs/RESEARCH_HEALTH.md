@@ -59,13 +59,14 @@ time, which prevents normal API settlement delay from producing an alert.
 `evaluate_health(snapshot, now)` returns a JSON-safe report. Observation stalls
 are checked only while at least one fixture is expected to be eligible. Each
 enabled discovery profile is checked independently. Candidate pools are
-intentionally bounded: reaching `occupied == effective_capacity` without any
-`not_admitted` candidates is a healthy steady state, not an incident. A pool
-warns when the latest discovery could not admit candidates, and becomes
-critical when rejections reach the policy threshold, a selected purge
-portfolio is deferred, counters are inconsistent, or occupancy exceeds the
-effective capacity. Durable retries and optional disk statistics have separate
-checks.
+intentionally bounded: reaching `occupied == effective_capacity` is a healthy
+steady state, and candidates left outside that bound by the latest discovery
+stay in the report as `not_admitted` without becoming an incident. Rules
+already under prospective test keep their seats until a later lifecycle
+checkpoint frees capacity; the next discovery fills the free seats. A pool
+becomes critical when a selected purge portfolio is deferred, counters are
+inconsistent, or occupancy exceeds the effective capacity. Durable retries
+and optional disk statistics have separate checks.
 
 `AlertTracker` adds notification behavior:
 

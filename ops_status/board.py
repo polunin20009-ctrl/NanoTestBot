@@ -327,6 +327,48 @@ def _champion_rows(
     return rows
 
 
+def _bounded_pool_shortfall_is_normal(
+    check_id: str,
+    metrics: Mapping[str, Any],
+) -> bool:
+    """A full bounded pool may leave extra discoveries unseated.
+
+    That shortfall is normal lifecycle. Invalid counters, occupancy above the
+    limit, and a deferred purge-transition portfolio stay real faults.
+    """
+
+    if not str(check_id).startswith("pools."):
+        return False
+    if metrics.get("purge_transition_portfolio_deferred"):
+        return False
+    not_admitted = metrics.get("not_admitted")
+    occupied = metrics.get("occupied")
+    capacity = metrics.get("effective_capacity", metrics.get("capacity"))
+    if isinstance(not_admitted, bool) or not isinstance(not_admitted, (int, float)):
+        return False
+    if isinstance(occupied, bool) or not isinstance(occupied, (int, float)):
+        return False
+    if isinstance(capacity, bool) or not isinstance(capacity, (int, float)):
+        return False
+    if int(not_admitted) <= 0 or int(capacity) <= 0 or int(occupied) > int(capacity):
+        return False
+    if str(metrics.get("capacity_state") or "") in {"invalid", "over_capacity"}:
+        return False
+    return True
+
+
+def _research_level_for_status(
+    check_id: str,
+    level: str,
+    metrics: Mapping[str, Any],
+) -> str:
+    if level in {"warning", "critical"} and _bounded_pool_shortfall_is_normal(
+        check_id, metrics
+    ):
+        return "ok"
+    return level
+
+
 def _research_check_summary(
     check_id: str,
     *,
@@ -454,6 +496,36 @@ def _research_health_rows(root: Path, now: datetime) -> List[Dict[str, Any]]:
     rows: List[Dict[str, Any]] = []
     overall = str(payload.get("overall") or "unknown")
     counts = payload.get("counts") or {}
+    checks = payload.get("checks") or []
+    if isinstance(checks, list) and checks:
+        critical_n = 0
+        warning_n = 0
+        for item in checks:
+            if not isinstance(item, dict):
+                continue
+            metrics = (
+                item.get("metrics") if isinstance(item.get("metrics"), dict) else {}
+            )
+            level = _research_level_for_status(
+                str(item.get("id") or ""),
+                str(item.get("level") or "unknown"),
+                metrics,
+            )
+            if level == "critical":
+                critical_n += 1
+            elif level == "warning":
+                warning_n += 1
+        if critical_n:
+            overall = "critical"
+        elif warning_n:
+            overall = "warning"
+        elif overall not in {"skipped"}:
+            overall = "ok"
+        counts = {
+            **(counts if isinstance(counts, dict) else {}),
+            "critical": critical_n,
+            "warning": warning_n,
+        }
     overall_status = {
         "ok": "ok",
         "warning": "watch",
@@ -509,7 +581,6 @@ def _research_health_rows(root: Path, now: datetime) -> List[Dict[str, Any]]:
         "disk.space": "Место на диске (исследования)",
         "runtime.live_feed": "Живой фид матчей",
     }
-    checks = payload.get("checks") or []
     if isinstance(checks, list):
         by_id = {
             str(item.get("id")): item
@@ -520,16 +591,20 @@ def _research_health_rows(root: Path, now: datetime) -> List[Dict[str, Any]]:
             item = by_id.get(check_id)
             if not item:
                 continue
-            level = str(item.get("level") or "unknown")
+            metrics = (
+                item.get("metrics") if isinstance(item.get("metrics"), dict) else {}
+            )
+            level = _research_level_for_status(
+                check_id,
+                str(item.get("level") or "unknown"),
+                metrics,
+            )
             status = {
                 "ok": "ok",
                 "warning": "watch",
                 "critical": "fix",
                 "skipped": "skipped",
             }.get(level, "watch")
-            metrics = (
-                item.get("metrics") if isinstance(item.get("metrics"), dict) else {}
-            )
             summary = _research_check_summary(
                 check_id, level=level, metrics=metrics
             )
