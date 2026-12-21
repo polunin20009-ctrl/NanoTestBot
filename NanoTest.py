@@ -78,6 +78,7 @@ from shadow_ml import (
     NN_ARTIFACT_ROLE,
     NN_ARTIFACT_TYPE,
     NN_FEATURE_PROFILE,
+    NN_FEATURE_PROFILE_LEGACY,
     POLICY_ARTIFACT_ROLE,
     POLICY_ARTIFACT_TYPE,
     ROLLING_ARTIFACT_ROLE,
@@ -1746,6 +1747,19 @@ SHADOW_ML_OFFLINE_READY_MIN_HISTORY_DAYS = max(
     1.0,
     float(os.environ.get("SHADOW_ML_OFFLINE_READY_MIN_HISTORY_DAYS", "56")),
 )
+# NN trains on a 30-day lookback, so the shared 56-day static gate can never
+# pass. Keep a margin under the lookback because span is first-to-last sample
+# time, which stays slightly below the window itself.
+DEFAULT_NN_OFFLINE_READY_MIN_HISTORY_DAYS = 21.0
+SHADOW_ML_NN_OFFLINE_READY_MIN_HISTORY_DAYS = max(
+    1.0,
+    float(
+        os.environ.get(
+            "SHADOW_ML_NN_OFFLINE_READY_MIN_HISTORY_DAYS",
+            str(DEFAULT_NN_OFFLINE_READY_MIN_HISTORY_DAYS),
+        )
+    ),
+)
 SHADOW_ML_OFFLINE_READY_MIN_SPLIT_FIXTURES = max(
     10,
     int(os.environ.get("SHADOW_ML_OFFLINE_READY_MIN_SPLIT_FIXTURES", "75")),
@@ -2342,6 +2356,7 @@ def log_feature_flags() -> None:
         "[SHADOW_ML_NN_CONFIG] enabled=%s challenger_shadow_only=true "
         "retrain_on_outcome=%s auto_retrain=%s train_lookback_days=%s "
         "worker_memory_limit_mb=%s worker_timeout_seconds=%s "
+        "offline_ready_min_history_days=%.1f "
         "feature_profile=%s model_file=%s "
         "predictions_file=%s rotate_max_bytes=%s",
         ENABLE_SHADOW_ML_NN_CHALLENGER,
@@ -2350,6 +2365,7 @@ def log_feature_flags() -> None:
         SHADOW_ML_NN_TRAIN_LOOKBACK_DAYS,
         SHADOW_ML_NN_WORKER_MEMORY_LIMIT_MB,
         SHADOW_ML_NN_TRAIN_SUBPROCESS_TIMEOUT_SECONDS,
+        SHADOW_ML_NN_OFFLINE_READY_MIN_HISTORY_DAYS,
         NN_FEATURE_PROFILE,
         SHADOW_ML_NN_MODEL_FILE,
         SHADOW_ML_NN_PREDICTIONS_FILE,
@@ -20706,6 +20722,22 @@ def _shadow_ml_config() -> ShadowMLConfig:
     )
 
 
+def _shadow_nn_offline_ready_min_span_days() -> float:
+    span_days = float(SHADOW_ML_NN_OFFLINE_READY_MIN_HISTORY_DAYS)
+    lookback_days = float(SHADOW_ML_NN_TRAIN_LOOKBACK_DAYS)
+    if lookback_days > 0.0 and span_days >= lookback_days:
+        # First-to-last sample time inside the lookback stays below the window,
+        # so a gate equal to the lookback can never become ready.
+        span_days = max(1.0, lookback_days - 1.0)
+    return span_days
+
+
+def _shadow_nn_config() -> ShadowMLConfig:
+    payload = dict(_shadow_ml_config().__dict__)
+    payload["offline_ready_min_span_days"] = _shadow_nn_offline_ready_min_span_days()
+    return ShadowMLConfig(**payload)
+
+
 def _shadow_ml_artifact_is_safe(artifact: Mapping[str, Any]) -> bool:
     if (
         not isinstance(artifact, Mapping)
@@ -20731,8 +20763,6 @@ def _shadow_rolling_artifact_is_safe(artifact: Mapping[str, Any]) -> bool:
 
 
 def _shadow_nn_artifact_is_safe(artifact: Mapping[str, Any]) -> bool:
-    from shadow_ml import NN_FEATURE_PROFILE_LEGACY
-
     profile = str(artifact.get("feature_profile") or "")
     if (
         not isinstance(artifact, Mapping)
@@ -21180,6 +21210,15 @@ def _train_shadow_ml_once_local(
                 config=_shadow_ml_config(),
                 now=train_now,
                 lookback_days=rolling_lookback_days,
+            )
+        elif variant == "nn":
+            artifact = train_shadow_nn_model(
+                records,
+                config=_shadow_nn_config(),
+                now=train_now,
+                static_predictions_path=SHADOW_ML_PREDICTIONS_FILE,
+                rolling_predictions_path=SHADOW_ML_ROLLING_PREDICTIONS_FILE,
+                release_input_records=True,
             )
         else:
             artifact = train_model(

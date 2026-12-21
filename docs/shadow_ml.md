@@ -135,11 +135,20 @@ default: the same shadow-ML daemon trains and refreshes the NN artifact on the
 usual schedule (startup plus periodic scans; not after every outcome unless
 `SHADOW_ML_NN_RETRAIN_ON_OUTCOME=true`). Training uses a 30-day lookback and
 copies only journal archives whose rotation stamp falls inside that window, so
-the worker does not join the full multi-month archive. The publish head keeps
+the worker does not join the full multi-month archive. Training extracts one
+target's feature samples at a time, spills them to a temporary file, then drops
+the joined observation payloads before the dense feature matrices are
+allocated, so a retrain can finish inside the existing 2560 MiB worker cap.
+Live and CLI NN trainers also join static and rolling prediction journals,
+matching the ML-foundation residual used at inference. The publish head keeps
 all incumbent live features plus a capped, deterministic budget of extra
 decision/gate keys (default 48 numeric / 16 categorical). Fit knobs default to
 36 epochs with patience 5; the isolated NN worker timeout defaults to 3600s and
-the address-space cap to 2560 MiB. Corrupt JSON lines are skipped. Manual
+the address-space cap to 2560 MiB. Offline readiness for the NN uses
+`SHADOW_ML_NN_OFFLINE_READY_MIN_HISTORY_DAYS` (default 21) rather than the
+shared static/rolling gate of 56 days, because a 30-day training window cannot
+span 56 days. If that NN span is set at or above the lookback, it is reduced to
+one day below the lookback. Corrupt JSON lines are skipped. Manual
 override: `scripts/train_shadow_nn.py` or `scripts/train_shadow_ml.py --variant nn`.
 Predictions never change Telegram or publication (`production_applied=false`).
 
@@ -351,6 +360,8 @@ Important environment variables:
 - `SHADOW_ML_CANDIDATE_MIN_FIXTURES`;
 - `SHADOW_ML_OFFLINE_READY_MIN_FIXTURES`;
 - `SHADOW_ML_OFFLINE_READY_MIN_HISTORY_DAYS`;
+- `SHADOW_ML_NN_OFFLINE_READY_MIN_HISTORY_DAYS`;
+- `SHADOW_ML_NN_TRAIN_LOOKBACK_DAYS`;
 - `SHADOW_ML_OFFLINE_READY_MIN_SPLIT_FIXTURES`;
 - `SHADOW_ML_OFFLINE_READY_MIN_ROWS`;
 - `SHADOW_ML_OFFLINE_READY_MIN_CLASS_FIXTURES`;

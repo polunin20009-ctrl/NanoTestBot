@@ -8,8 +8,12 @@ probability baseline.
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import math
+import os
+import pickle
+import tempfile
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
@@ -729,6 +733,65 @@ def _train_target_nn(
     return result
 
 
+def _trim_nn_training_memory() -> None:
+    """Collect cycles and, on Linux, return free heap pages to the OS.
+
+    The isolated worker is capped by address space, so a successful ``gc``
+    that leaves RSS high can still make the next allocation fail.
+    """
+
+    gc.collect()
+    try:
+        import ctypes
+
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (AttributeError, OSError):
+        return
+
+
+def _release_nn_training_payloads(
+    *,
+    records: Iterable[Mapping[str, Any]],
+    raw_records: List[Mapping[str, Any]],
+    materialized: List[Dict[str, Any]],
+    eligible: List[Dict[str, Any]],
+    release_input_records: bool,
+) -> None:
+    """Drop observation payloads once compact per-target samples exist.
+
+    The isolated NN worker is capped near 2560 MiB. Keeping the joined history,
+    the ML-foundation copies, and the eligible wrappers alive while dense
+    feature matrices are built is what previously exhausted that cap.
+    """
+
+    materialized.clear()
+    eligible.clear()
+    if raw_records is not records:
+        raw_records.clear()
+    if release_input_records and isinstance(records, list):
+        records.clear()
+    _trim_nn_training_memory()
+
+
+def _spill_nn_target_samples(
+    directory: str,
+    target: str,
+    samples: List[Dict[str, Any]],
+) -> str:
+    path = os.path.join(directory, f"{target}.pkl")
+    with open(path, "wb") as handle:
+        pickle.dump(samples, handle, protocol=pickle.HIGHEST_PROTOCOL)
+    return path
+
+
+def _load_nn_target_samples(path: str) -> List[Dict[str, Any]]:
+    with open(path, "rb") as handle:
+        payload = pickle.load(handle)
+    if not isinstance(payload, list):
+        raise TypeError("NN sample spill must contain a list")
+    return payload
+
+
 def train_shadow_nn_model(
     records: Iterable[Mapping[str, Any]],
     config: Optional[core.ShadowMLConfig] = None,
@@ -737,6 +800,7 @@ def train_shadow_nn_model(
     *,
     static_predictions_path: Optional[str] = None,
     rolling_predictions_path: Optional[str] = None,
+    release_input_records: bool = False,
 ) -> Dict[str, Any]:
     """Train next15, to90, and shadow publish heads from joined observations."""
 
@@ -746,7 +810,7 @@ def train_shadow_nn_model(
     selected_knobs = knobs or ShadowNNTrainingKnobs()
     from .ml_foundation import enrich_records_with_ml_foundation
 
-    raw_records = list(records)
+    raw_records = records if isinstance(records, list) else list(records)
     materialized = enrich_records_with_ml_foundation(
         raw_records,
         static_predictions_path=static_predictions_path,
@@ -759,18 +823,41 @@ def train_shadow_nn_model(
         contract_key=str(training_contract.get("key") or "") or None,
     )
     split = core._split_fixture_groups(eligible, selected_config)
+    split_metadata = core._split_metadata(split, eligible)
     created_at = core._normalise_now(now)
-    targets = {
-        target: _train_target_nn(
-            target,
-            _nn_target_samples(eligible, target, knobs=selected_knobs),
-            split,
-            selected_config,
-            selected_knobs,
-            summary,
+    targets: Dict[str, Any] = {}
+    # Keep only one target's feature samples in RAM. Holding next15, to90, and
+    # publish samples together already exceeds the 2560 MiB worker cap.
+    with tempfile.TemporaryDirectory(prefix="shadow-nn-train-") as spill_dir:
+        spilled_paths: Dict[str, str] = {}
+        for target in NN_TARGET_NAMES:
+            samples = _nn_target_samples(
+                eligible, target, knobs=selected_knobs
+            )
+            spilled_paths[target] = _spill_nn_target_samples(
+                spill_dir, target, samples
+            )
+            del samples
+            _trim_nn_training_memory()
+        _release_nn_training_payloads(
+            records=records,
+            raw_records=raw_records,
+            materialized=materialized,
+            eligible=eligible,
+            release_input_records=release_input_records,
         )
-        for target in NN_TARGET_NAMES
-    }
+        for target in NN_TARGET_NAMES:
+            samples = _load_nn_target_samples(spilled_paths[target])
+            targets[target] = _train_target_nn(
+                target,
+                samples,
+                split,
+                selected_config,
+                selected_knobs,
+                summary,
+            )
+            del samples
+            _trim_nn_training_memory()
     artifact: Dict[str, Any] = {
         "artifact_type": NN_ARTIFACT_TYPE,
         "artifact_role": NN_ARTIFACT_ROLE,
@@ -791,7 +878,7 @@ def train_shadow_nn_model(
         ),
         "config": {**asdict(selected_config), **asdict(selected_knobs)},
         "training_summary": summary,
-        "splits": core._split_metadata(split, eligible),
+        "splits": split_metadata,
         "targets": targets,
         "status": (
             "offline_ready"

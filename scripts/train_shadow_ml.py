@@ -194,10 +194,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     elif args.variant == "nn":
         artifact = train_shadow_nn_model(
             records,
-            config=bot._shadow_ml_config(),
+            config=bot._shadow_nn_config(),
             now=train_now,
             static_predictions_path=bot.SHADOW_ML_PREDICTIONS_FILE,
             rolling_predictions_path=bot.SHADOW_ML_ROLLING_PREDICTIONS_FILE,
+            release_input_records=True,
         )
     else:
         artifact = train_shadow_model(
