@@ -74,13 +74,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             parser.error(str(exc))
 
     train_now = datetime.now(timezone.utc)
-    records, history_spool = bot.load_shadow_ml_training_history(args.input)
+    records, history_spool = bot.load_shadow_ml_training_history(
+        args.input,
+        lookback_days=float(bot.SHADOW_ML_NN_TRAIN_LOOKBACK_DAYS),
+        now=train_now,
+    )
     artifact = train_shadow_nn_model(
         records,
-        config=bot._shadow_ml_config(),
+        config=bot._shadow_nn_config(),
         now=train_now,
         static_predictions_path=bot.SHADOW_ML_PREDICTIONS_FILE,
         rolling_predictions_path=bot.SHADOW_ML_ROLLING_PREDICTIONS_FILE,
+        release_input_records=True,
     )
     written = False
     if not args.dry_run:

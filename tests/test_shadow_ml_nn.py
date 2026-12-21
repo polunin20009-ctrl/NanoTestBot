@@ -179,3 +179,134 @@ def test_publish_feature_budget_is_capped_deterministically() -> None:
     assert len(extra_categorical) <= 4
     assert first_numeric == second_numeric
     assert first_categorical == second_categorical
+
+
+def test_nn_training_keeps_caller_rows_unless_release_requested() -> None:
+    rows = _training_rows(20)
+    original_count = len(rows)
+    train_shadow_nn_model(
+        rows,
+        config=_nn_config(max_epochs=1),
+        knobs=_nn_knobs(hidden_size=2),
+        now="2026-03-01T00:00:00+00:00",
+    )
+    assert len(rows) == original_count
+
+    released = list(rows)
+    train_shadow_nn_model(
+        released,
+        config=_nn_config(max_epochs=1),
+        knobs=_nn_knobs(hidden_size=2),
+        now="2026-03-01T00:00:00+00:00",
+        release_input_records=True,
+    )
+    assert released == []
+
+
+def test_nn_span_gate_can_follow_the_training_window() -> None:
+    rows = _training_rows(20)
+    blocked = train_shadow_nn_model(
+        rows,
+        config=_nn_config(offline_ready_min_span_days=56.0, max_epochs=1),
+        knobs=_nn_knobs(hidden_size=2),
+        now="2026-03-01T00:00:00+00:00",
+    )
+    allowed = train_shadow_nn_model(
+        rows,
+        config=_nn_config(offline_ready_min_span_days=18.0, max_epochs=1),
+        knobs=_nn_knobs(hidden_size=2),
+        now="2026-03-01T00:00:00+00:00",
+    )
+    for target in NN_TARGET_NAMES:
+        assert "offline_min_span_days" in blocked["targets"][target]["readiness_reasons"]
+        assert "offline_min_span_days" not in allowed["targets"][target]["readiness_reasons"]
+    assert blocked["config"]["offline_ready_min_span_days"] == 56.0
+    assert allowed["config"]["offline_ready_min_span_days"] == 18.0
+
+
+def test_nn_config_span_stays_inside_lookback_and_static_gate_is_unchanged(
+    monkeypatch,
+) -> None:
+    import NanoTest as bot
+
+    nn_config = bot._shadow_nn_config()
+    static_config = bot._shadow_ml_config()
+    assert nn_config.offline_ready_min_span_days == (
+        bot.SHADOW_ML_NN_OFFLINE_READY_MIN_HISTORY_DAYS
+    )
+    assert nn_config.offline_ready_min_span_days < bot.SHADOW_ML_NN_TRAIN_LOOKBACK_DAYS
+    assert static_config.offline_ready_min_span_days == (
+        bot.SHADOW_ML_OFFLINE_READY_MIN_HISTORY_DAYS
+    )
+    assert static_config.offline_ready_min_span_days == 56.0
+
+    monkeypatch.setattr(bot, "SHADOW_ML_NN_OFFLINE_READY_MIN_HISTORY_DAYS", 56.0)
+    monkeypatch.setattr(bot, "SHADOW_ML_NN_TRAIN_LOOKBACK_DAYS", 30.0)
+    assert bot._shadow_nn_offline_ready_min_span_days() == 29.0
+
+
+def test_local_nn_trainer_joins_ml_journals_and_uses_nn_span(
+    monkeypatch, tmp_path
+) -> None:
+    import NanoTest as bot
+
+    captured = {}
+    artifact = {
+        "artifact_type": bot.NN_ARTIFACT_TYPE,
+        "artifact_role": bot.NN_ARTIFACT_ROLE,
+        "feature_profile": bot.NN_FEATURE_PROFILE,
+        "model_id": "nn-local",
+        "production_applied": False,
+        "status": "collecting",
+        "training_summary": {"span_days": 21.0},
+    }
+
+    def fake_train(records, **kwargs):
+        captured["records"] = records
+        captured["kwargs"] = kwargs
+        return artifact
+
+    monkeypatch.setattr(bot, "ENABLE_SHADOW_ML_NN_CHALLENGER", True)
+    monkeypatch.setattr(
+        bot,
+        "load_shadow_ml_training_history",
+        lambda path, **kwargs: (
+            [{"fixture_id": 1}],
+            {"records_scanned": 1, "joined_training_rows": 1},
+        ),
+    )
+    monkeypatch.setattr(
+        bot,
+        "summarize_shadow_ml_training_data",
+        lambda value: {
+            "eligible_records": 1,
+            "unique_fixtures": 1,
+            "span_days": 21.0,
+            "training_data_hash": "hash",
+        },
+    )
+    monkeypatch.setattr(bot, "load_shadow_nn_model_cached", lambda force=False: {})
+    monkeypatch.setattr(bot, "train_shadow_nn_model", fake_train)
+    monkeypatch.setattr(bot, "_shadow_nn_artifact_is_safe", lambda value: True)
+    monkeypatch.setattr(bot, "save_shadow_ml_model_file", lambda path, value: None)
+    monkeypatch.setattr(bot, "_set_shadow_ml_variant_cache", lambda *args, **kwargs: None)
+
+    result = bot._train_shadow_ml_once_local(
+        force=True,
+        trigger="test-nn",
+        history_path=str(tmp_path / "history.jsonl"),
+        output_path=str(tmp_path / "nn-candidate.json"),
+        variant="nn",
+    )
+
+    assert result["status"] == "trained"
+    kwargs = captured["kwargs"]
+    assert kwargs["static_predictions_path"] == bot.SHADOW_ML_PREDICTIONS_FILE
+    assert kwargs["rolling_predictions_path"] == bot.SHADOW_ML_ROLLING_PREDICTIONS_FILE
+    assert kwargs["release_input_records"] is True
+    assert kwargs["config"].offline_ready_min_span_days == (
+        bot._shadow_nn_offline_ready_min_span_days()
+    )
+    assert kwargs["config"].offline_ready_min_span_days < (
+        bot._shadow_ml_config().offline_ready_min_span_days
+    )
