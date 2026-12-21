@@ -15,9 +15,9 @@ Safety properties:
 - the profile binding inside SQLite must match the requested profile;
 - only `candidate`, `shadow`, `ready`, and `active` phases occupy the live pool;
 - `occupied == effective_capacity` is reported as a normal bounded-pool state;
-  health severity comes from actual `not_admitted` candidates, a deferred
-  transition portfolio, or invalid/over-capacity counters rather than the
-  occupancy percentage alone;
+  `not_admitted` stays a telemetry count of candidates the latest discovery
+  could not seat. Health severity comes from a deferred transition portfolio
+  or invalid/over-capacity counters rather than occupancy or that shortfall;
 - the latest registry's `pool.effective_limit` is used during the bounded
   purge-policy migration; configured capacity and transition reserve remain
   separate report fields, so intentional one-generation overlap is not

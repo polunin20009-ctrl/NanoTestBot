@@ -125,7 +125,11 @@ def test_collects_profile_summary_pool_journal_disk_and_runtime_counters(tmp_pat
     assert snapshot["outcomes"] == outcomes and snapshot["outcomes"] is not outcomes
     assert snapshot["retries"] == retries and snapshot["retries"] is not retries
     assert snapshot["disk"]["free_bytes"] > 0
-    assert evaluate_health(snapshot, NOW)["overall"] == "warning"  # two rejected candidates
+    report = evaluate_health(snapshot, NOW)
+    assert next(item for item in report["checks"] if item["id"] == f"pools.{spec.profile_id}")[
+        "level"
+    ] == "ok"
+    assert report["overall"] == "warning"  # retry queue still pending without a timestamp
     json.dumps(snapshot)
 
 
